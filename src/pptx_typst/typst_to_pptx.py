@@ -197,7 +197,7 @@ def viewport(child):
     return w,h,dx,dy
 
 
-def text_runs(child):
+def text_runs(child, *, table_run=False):
     out=[]
     # Starter-module calls such as ``child: PptxText(...)`` are ordinary
     # function expressions and therefore have no leading Typst markup ``#``.
@@ -224,6 +224,10 @@ def text_runs(child):
         font_names=re.findall(r'"([^"]+)"',a.get('font','"Aptos"')) or ['Aptos']
         cs_font=font_names[0]
         latin_font=font_names[-1]
+        # Imported table runs append this family as a Typst rendering fallback,
+        # not a request to replace the primary PowerPoint Latin typeface.
+        if table_run and len(font_names)==2 and latin_font=='Libertinus Serif':
+            latin_font=cs_font
         weight=txt_decode(a.get('weight','"regular"')).lower()
         black=weight=='black'
         if black and not latin_font.endswith(' Black'):
@@ -525,13 +529,78 @@ def table_cells(raw):
         return [length(v) for v in re.findall(NUM+r'\s*(?:pt|mm|cm|in)?',args.get(name,''))]
     cols=values('columns');rows=values('rows')
     if not cells or not cols or not rows or len(cells)!=len(cols)*len(rows):return None
-    return cols,rows,cells
+    return cols,rows,cells,args
+
+
+def table_insets(value, inherited):
+    """Resolve the static Typst sides syntax without positional guessing."""
+    if value is None or value.strip() == 'auto':
+        return inherited
+    value = value.strip()
+    units = {'pt': 1.0, 'mm': 72 / 25.4, 'cm': 72 / 2.54, 'in': 72.0}
+
+    def absolute(v, fallback):
+        match = re.fullmatch(f'({NUM})\\s*(pt|mm|cm|in)', v)
+        if not match:
+            return fallback
+        return max(0.0, float(match.group(1)) * units[match.group(2)])
+
+    if not (value.startswith('(') and value.endswith(')')):
+        return tuple(absolute(value, fallback) for fallback in inherited)
+    sides = kwargs(value[1:-1])
+    keys = (('left','x'),('right','x'),('top','y'),('bottom','y'))
+    return tuple(absolute(sides.get(side, sides.get(axis, sides.get('rest', ''))), fallback)
+                 for (side, axis), fallback in zip(keys, inherited))
+
+
+def table_paragraph_runs(body):
+    """Read editable text and breaks from the static table body subset."""
+    marker = re.compile(r'(?<!\\)#(?P<kind>text\(|linebreak\(\)|parbreak\(\))')
+    paragraph = []
+    cursor = 0
+
+    def add_plain(value, *, before_break=False):
+        if re.search(r'(?<!\\)#\w+\(', value):
+            return
+        value = re.sub(r'\s+', ' ', value)
+        value = re.sub(r'\\([@#$\[\]\\])', r'\1', value)
+        if before_break:
+            value = value.rstrip()
+        if not paragraph or paragraph[-1] is None:
+            value = value.lstrip()
+        if value:
+            paragraph.append({'text': value})
+
+    while match := marker.search(body, cursor):
+        kind = match.group('kind')
+        add_plain(body[cursor:match.start()], before_break=kind != 'text(')
+        cursor = match.end()
+        if kind == 'parbreak()':
+            yield paragraph
+            paragraph = []
+        elif kind == 'linebreak()':
+            paragraph.append(None)
+        else:
+            _, end = balanced(body, cursor - 1)
+            block = re.match(r'\s*\[', body[end:])
+            if block:
+                start = end + block.end() - 1
+                _, end = balanced(body, start, '[', ']')
+            for run in text_runs(body[match.start():end], table_run=True):
+                for index, value in enumerate(run['text'].split('\n')):
+                    if index:
+                        paragraph.append(None)
+                    if value:
+                        paragraph.append(dict(run, text=value))
+            cursor = end
+    add_plain(body[cursor:], before_break=True)
+    yield paragraph
 
 
 def add_table(slide,child,x,y,rot,audit,slide_num):
     parsed=table_cells(child)
     if not parsed:return False
-    cols,rows,cells=parsed
+    cols,rows,cells,args=parsed
     if any(v<=0 for v in cols+rows):return False
     total_w=sum(cols);total_h=sum(rows)
     shape=slide.shapes.add_table(len(rows),len(cols),Pt(x),Pt(y),Pt(total_w),Pt(total_h))
@@ -550,17 +619,30 @@ def add_table(slide,child,x,y,rot,audit,slide_num):
                 srgb=solid_fill[0].xpath('./a:srgbClr') if solid_fill else []
                 if srgb:
                     alpha=OxmlElement('a:alpha');alpha.set('val',str(round(opacity*100000)));srgb[0].append(alpha)
-        inset=style.get('inset','')
-        vals=[length(v) for v in re.findall(NUM+r'\s*pt',inset)]
-        if vals:
-            mx=vals[0];my=vals[1] if len(vals)>1 else mx
-            cell.margin_left=cell.margin_right=Pt(mx);cell.margin_top=cell.margin_bottom=Pt(my)
-        align=style.get('align','left')
-        cell.text_frame.paragraphs[0].alignment=(PP_ALIGN.RIGHT if 'right' in align else PP_ALIGN.CENTER if 'center' in align else PP_ALIGN.LEFT)
-        cell.vertical_anchor=MSO_ANCHOR.MIDDLE if ('horizon' in align or 'center' in align) else MSO_ANCHOR.BOTTOM if 'bottom' in align else MSO_ANCHOR.TOP
-        tf=cell.text_frame;tf.clear();tf.word_wrap=True;p=tf.paragraphs[0]
-        for item in text_runs(body):
-            r=p.add_run();r.text=item['text'];r.font.name=item['font'];r.font.size=Pt(item['size']);r.font.bold=item['bold'];r.font.color.rgb=RGBColor(*item['color'])
+        insets=table_insets(style.get('inset'), table_insets(args.get('inset'), (5.0,)*4))
+        for side, value in zip(('left','right','top','bottom'), insets):
+            setattr(cell,f'margin_{side}',Pt(value))
+        align=style.get('align','auto')
+        if align=='auto':
+            align=args.get('align','auto')
+        components={part.strip() for part in align.split('+')}
+        horizontal=PP_ALIGN.RIGHT if 'right' in components else PP_ALIGN.CENTER if 'center' in components else PP_ALIGN.LEFT
+        cell.vertical_anchor=MSO_ANCHOR.MIDDLE if 'horizon' in components else MSO_ANCHOR.BOTTOM if 'bottom' in components else MSO_ANCHOR.TOP
+        tf=cell.text_frame;tf.clear();tf.word_wrap=True
+        for index, items in enumerate(table_paragraph_runs(body)):
+            p=tf.paragraphs[0] if index==0 else tf.add_paragraph()
+            p.alignment=horizontal
+            for item in items:
+                if item is None:
+                    p.add_line_break()
+                    continue
+                r=p.add_run();r.text=item['text']
+                if 'size' not in item:
+                    r.font.size=Pt(11)  # Typst's default text size for plain cell content.
+                    continue
+                set_run_typeface(r,item['latin_font'],item['cs_font'],item['bold'],item['italic'])
+                r.font.size=Pt(item['size']);r.font.color.rgb=RGBColor(*item['color'])
+        audit['text_content'].append(tf.text)
         stroke=style.get('stroke','')
         for side,tag in (('left','lnL'),('right','lnR'),('top','lnT'),('bottom','lnB')):
             found=re.search(side+r'\s*:\s*(none|'+NUM+r'pt\s*\+\s*rgb\("#[\da-fA-F]{6}"\))',stroke)
@@ -572,7 +654,6 @@ def add_table(slide,child,x,y,rot,audit,slide_num):
     if abs(rot)>0.001:shape._element.xfrm.set('rot',str(round(rot*60000)))
     audit['tables']+=1
     audit['items'].append({'slide':slide_num,'type':'table','x':round(x,2),'y':round(y,2),'w':round(total_w,2),'h':round(total_h,2),'rows':len(rows),'columns':len(cols),'rotation':round(rot,2)})
-    audit['text_content'].extend(''.join(r['text'] for r in text_runs(body)) for _,body in cells)
     return True
 
 

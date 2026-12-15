@@ -146,7 +146,7 @@ versions and run the font preflight before delivery.
 | Text and title/body placeholders | Editable text with supported paragraph and inheritance properties | Editable text and native supported placeholders |
 | Images and common vector media | Original assets retained; EMF/WMF may use a render derivative | PNG/JPEG; SVG with an Office fallback (external SVGs may need Cairo) |
 | Shapes, lines, fills, transparency | Common geometry and styling; complex masks and some shapes may be approximated | Common rectangles, ellipses, lines, and supported static shapes |
-| Tables | Editable text, dimensions, alignment, fills, and common borders; merged cells unsupported | Basic rectangular tables |
+| Tables | Editable text, dimensions, four-edge cell insets, horizontal and vertical anchors, fills, common borders, and explicit text breaks | Editable rectangular tables with four-edge insets, separate anchors, styled or plain text, and explicit text breaks; merged cells unsupported |
 | Masters and layouts | Reusable hierarchy preserved | Native parts for statically resolvable declarations |
 | SmartArt and charts | A stored SmartArt drawing cache may be emitted as a static SVG; charts unsupported | Unsupported |
 | Animation and transitions | Unsupported | Unsupported |

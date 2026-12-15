@@ -5,7 +5,7 @@ from pathlib import Path
 from copy import deepcopy
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
-from pptx.enum.text import PP_ALIGN
+from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from zipfile import ZipFile
 import numpy as np
 import json,math,hashlib,os,shutil,re
@@ -926,7 +926,8 @@ def table_style_color(scheme,transform=None):
 
 def table_cell_typst(sh, row_idx, col_idx, cell, table_style, banded):
     """Build an editable Typst table cell with source text and direct formatting."""
-    tcPr=cell._tc.tcPr or cell._tc.get_or_add_tcPr()
+    tcPr=cell._tc.tcPr
+    if tcPr is None:tcPr=cell._tc.get_or_add_tcPr()
     row_count=len(sh.table.rows);col_count=len(sh.table.columns)
     fill_node=tcPr.xpath('./a:solidFill/*')
     fill=typst_color_expr(fill_node[0]) if fill_node else 'none'
@@ -958,16 +959,31 @@ def table_cell_typst(sh, row_idx, col_idx, cell, table_style, banded):
             if row_idx==0 and sh.table.first_row:fill='rgb("'+table_style_color('accent1')+'")'
             elif banded and row_idx%2==0:fill='rgb("'+table_style_color('accent1','<a:tint val="40000"/>')+'")'
             else:fill='rgb("'+table_style_color('accent1','<a:tint val="20000"/>')+'")'
-    margin_x=(cell.margin_left+cell.margin_right)/(2*EMU)
-    margin_y=(cell.margin_top+cell.margin_bottom)/(2*EMU)
-    valign={1:'top',3:'center + horizon',4:'bottom'}.get(int(cell.vertical_anchor or 3),'center + horizon')
-    align=valign
+    # DrawML cell margins apply to individual edges; averaging them can
+    # move text even in a centered cell (whose usable center changes).
+    margins=(('left',cell.margin_left),('right',cell.margin_right),
+             ('top',cell.margin_top),('bottom',cell.margin_bottom))
+    inset='('+', '.join(f'{side}:{value/EMU:.3f}pt' for side,value in margins)+')'
+    # Horizontal center and vertical horizon are independent Typst axes.
+    # Leaving the latter implicit loses explicit bottom anchoring.
+    valign={MSO_ANCHOR.MIDDLE:'horizon',MSO_ANCHOR.BOTTOM:'bottom'}.get(cell.vertical_anchor,'top')
+    align='left + '+valign
     paragraphs=[]
     for pa in cell.text_frame.paragraphs:
         ha='center' if pa.alignment==PP_ALIGN.CENTER else 'right' if pa.alignment==PP_ALIGN.RIGHT else 'left'
-        align=ha+(' + horizon' if valign=='center + horizon' else '')
+        align=ha+' + '+valign
         bits=[]
-        for run in pa.runs:
+        runs=iter(pa.runs)
+        for item in pa._p:
+            tag=etree.QName(item).localname
+            # python-pptx exposes a:br in paragraph.text but not paragraph.runs.
+            # Emit it in source order without flattening editable text runs.
+            if tag=='br':
+                bits.append('#linebreak()')
+                continue
+            if tag!='r':
+                continue
+            run=next(runs)
             if not run.text:continue
             font=font_mapping(run.font.name)
             size=run.font.size.pt if run.font.size else 14.0
@@ -998,7 +1014,7 @@ def table_cell_typst(sh, row_idx, col_idx, cell, table_style, banded):
             edges.append(side+f': {weight:.3f}pt + rgb("{color}")')
         else:edges.append(side+': 0.5pt + rgb("#FFFFFF")')
     stroke='('+', '.join(edges)+')'
-    return f'table.cell(fill:{fill},stroke:{stroke},inset:(x:{margin_x:.3f}pt,y:{margin_y:.3f}pt),align:{align})[{body}]'
+    return f'table.cell(fill:{fill},stroke:{stroke},inset:{inset},align:{align})[{body}]'
 
 def normalize_table_row_heights(frame_height, row_heights):
     """Fit source row proportions to the PPTX table frame when OOXML is stale."""
