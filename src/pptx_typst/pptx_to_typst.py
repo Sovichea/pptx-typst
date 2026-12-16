@@ -5,7 +5,7 @@ from pathlib import Path
 from copy import deepcopy
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
-from pptx.enum.text import PP_ALIGN
+from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from zipfile import ZipFile
 import numpy as np
 import json,math,hashlib,os,shutil,re
@@ -18,6 +18,8 @@ from collections import Counter,defaultdict
 import argparse
 from .pptx_geometry import shape_paths, preset_path
 from .pptx_mask import mask_image
+from .table_spans import source_spans
+from .table_styles import KHMER_COVERAGE, cell_paint, scheme_color, srgb_tint, table_border_role, table_font_families, table_style_definition, table_style_parts
 from .media_compat import convert_metafile
 from .paragraph_layout import resolve_paragraph_style, typst_target_pitch, typst_spacing
 
@@ -310,7 +312,7 @@ def body_tab_size(sh,pa):
         return int(ppr[0].get('defTabSz'))/EMU
     return 36.0
 
-def resolve_color_node(node, default=None, color_map=None):
+def resolve_color_node(node, default=None, color_map=None, *, drawingml_tint=False):
     if node is None:return default
     k=etree.QName(node).localname
     if k=='srgbClr':color='#'+(node.get('val') or '000000')
@@ -329,7 +331,7 @@ def resolve_color_node(node, default=None, color_map=None):
             t=etree.QName(change).localname;v=int(change.get('val','100000'))/100000
             if t=='lumMod':rgb=[int(max(0,min(255,c*v))) for c in rgb]
             elif t=='lumOff':rgb=[int(max(0,min(255,c+255*v))) for c in rgb]
-            elif t=='tint':rgb=[int(max(0,min(255,c*(1-v)+255*v))) for c in rgb]
+            elif t=='tint':rgb=[srgb_tint(c,v) if drawingml_tint else int(max(0,min(255,c*(1-v)+255*v))) for c in rgb]
             elif t=='shade':rgb=[int(max(0,min(255,c*v))) for c in rgb]
         color='#'+''.join(f'{c:02X}' for c in rgb)
     except Exception:pass
@@ -355,9 +357,9 @@ def color_opacity_in(parent, prefix):
     nodes=xpath_ns(parent,prefix+'/a:srgbClr | '+prefix+'/a:schemeClr | '+prefix+'/a:sysClr | '+prefix+'/a:prstClr')
     return color_opacity(nodes[0]) if nodes else 1.0
 
-def typst_color_expr(node, default='#FFFFFF'):
+def typst_color_expr(node, default='#FFFFFF', *, drawingml_tint=False):
     """Represent a DrawingML color and its alpha in Typst's 8-digit hex form."""
-    color=resolve_color_node(node,default)
+    color=resolve_color_node(node,default,drawingml_tint=drawingml_tint)
     if not color:return 'none'
     opacity=color_opacity(node)
     if opacity<.99999:
@@ -919,86 +921,258 @@ def content_for_text(sh, ew, eh, sx, sy):
     return 'PptxTextFrame('+',\n  '.join(fields)+')'
 
 
-def table_style_color(scheme,transform=None):
-    transform=transform or ''
-    node=etree.fromstring(f'<a:schemeClr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" val="{scheme}">{transform}</a:schemeClr>'.encode())
-    return resolve_color_node(node,'#FFFFFF')
+def table_paragraph_defaults(cell, paragraph):
+    """Paragraph style sources specific to a table, low-level defaults last."""
+    level=min(max(1,paragraph.level+1),9)
+    kinds=(f'lvl{level}pPr','defPPr')
+    local=xpath_ns(paragraph._p,'./a:pPr')
+    for kind in kinds:
+        local.extend(xpath_ns(cell._tc,f'./a:txBody/a:lstStyle/a:{kind}'))
+    presentation=[
+        node for kind in kinds
+        for node in xpath_ns(prs._element,f'./p:defaultTextStyle/a:{kind}')
+    ]
+    return local,presentation
 
-def table_cell_typst(sh, row_idx, col_idx, cell, table_style, banded):
+
+def table_run_format(run, local, presentation, text_parts):
+    """Prefer explicit and inherited run attributes over table defaults."""
+    direct=xpath_ns(run._r,'./a:rPr')
+    local=direct+local
+    inherited=presentation
+    size=next((value for node in local+inherited if (value:=oxml_size(node)) is not None),18.0)
+    font=next((value for node in local if (value:=oxml_font(node))),None)
+    if not font:
+        ref=next((nodes[0] for part in text_parts if (nodes:=xpath_ns(part,'./a:fontRef'))),None)
+        if ref is not None and ref.get('idx') in ('major','minor'):
+            font='+mj-lt' if ref.get('idx')=='major' else '+mn-lt'
+        else:
+            font=next((value for node in inherited if (value:=oxml_font(node))),'+mn-lt')
+    def flag(name):
+        v=next((node.get(name) for node in local+text_parts+inherited if node.get(name) not in (None,'def')),None)
+        return v in ('1','true','on')
+    cs=next((nodes[0] for node in local+inherited if (nodes:=xpath_ns(node,'./a:cs/@typeface'))
+             and nodes[0] and not nodes[0].startswith('+')),None)
+    lang=next((node.get('lang') for node in local+inherited if node.get('lang')),None)
+    return font_mapping(expand_theme_font(font)),cs,lang,size,('bold' if flag('b') else 'regular'),flag('i')
+
+
+def table_font_expression(latin, cs):
+    choices=[stylize(family) for family in table_font_families(latin)]
+    if cs and cs!=latin:
+        # Khmer-only coverage stops the complex-script font from replacing
+        # the declared Latin face if its glyph set also supports Latin.
+        choices.insert(0,f'(name:{stylize(cs)},covers:regex({stylize(KHMER_COVERAGE)}))')
+    return '('+', '.join(choices)+',)' if len(choices)==1 else '('+', '.join(choices)+')'
+
+
+TABLE_THEME_FORMATS={}
+
+
+def table_theme_formats():
+    if CURRENT_SLIDE is None:
+        return (),(),()
+    theme=owner_theme_part(CURRENT_SLIDE)
+    if theme is None:
+        return (),(),()
+    key=str(theme.partname)
+    if key not in TABLE_THEME_FORMATS:
+        root=etree.fromstring(theme.blob)
+        base='./a:themeElements/a:fmtScheme'
+        TABLE_THEME_FORMATS[key]=tuple(xpath_ns(root,f'{base}/a:{part}/*')
+                                      for part in ('fillStyleLst','bgFillStyleLst','lnStyleLst'))
+    return TABLE_THEME_FORMATS[key]
+
+
+def table_phclr(pigment, reference):
+    if etree.QName(pigment).localname!='schemeClr' or pigment.get('val')!='phClr':
+        return pigment
+    reference_colors=xpath_ns(reference,'./a:srgbClr | ./a:schemeClr | ./a:sysClr | ./a:prstClr')
+    if not reference_colors:
+        return None
+    color=deepcopy(reference_colors[0])
+    for transform in pigment:
+        color.append(deepcopy(transform))
+    return color
+
+
+def table_fill_reference(reference):
+    """Resolve a solid fillRef in the active slide theme, including phClr."""
+    try:
+        index=int(reference.get('idx','0'))
+    except (ValueError,TypeError):
+        return None
+    if index in (0,1000):
+        return False
+    if index<1:
+        return None
+    regular,background,_=table_theme_formats()
+    styles,index=(background,index-1001) if index>1000 else (regular,index-1)
+    if index>=len(styles):
+        return None
+    fill=styles[index]
+    name=etree.QName(fill).localname
+    if name=='noFill':
+        return False
+    if name!='solidFill' or not len(fill):
+        return None
+    return table_phclr(fill[0],reference)
+
+
+def table_border_expression(line, reference=None):
+    """Translate a direct or theme-referenced solid edge stroke."""
+    if xpath_ns(line,'./a:noFill'):
+        return 'none'
+    colors=xpath_ns(line,'./a:solidFill/*')
+    pigment=colors[0] if colors else None
+    if reference is not None and pigment is not None:
+        pigment=table_phclr(pigment,reference)
+    color=typst_color_expr(pigment,drawingml_tint=True) if pigment is not None else 'rgb("#FFFFFF")'
+    try:
+        weight=float(line.get('w','6350'))/EMU
+    except ValueError:
+        weight=.5
+    return f'{weight:.3f}pt + {color}' if weight>0 else 'none'
+
+
+def table_cell_border(tc_pr, tag, side, zones, row, col, rows, cols, rowspan, colspan):
+    direct=xpath_ns(tc_pr,'./a:'+tag)
+    if direct:
+        return table_border_expression(direct[0])
+    for name,zone in zones:
+        role=table_border_role(name,side,row,col,rows,cols,rowspan,colspan)
+        edge=xpath_ns(zone,f'./a:tcBdr/a:{role}/a:ln')
+        if edge:
+            return table_border_expression(edge[0])
+        refs=xpath_ns(zone,f'./a:tcBdr/a:{role}/a:lnRef')
+        if refs:
+            try:
+                index=int(refs[0].get('idx','0'))
+            except ValueError:
+                continue
+            if index==0:
+                return 'none'
+            _,_,lines=table_theme_formats()
+            if 1<=index<=len(lines):
+                return table_border_expression(lines[index-1],refs[0])
+    return None
+
+
+def table_cell_typst(sh, row_idx, col_idx, cell, properties, table_style, accent, rowspan, colspan):
     """Build an editable Typst table cell with source text and direct formatting."""
-    tcPr=cell._tc.tcPr or cell._tc.get_or_add_tcPr()
-    row_count=len(sh.table.rows);col_count=len(sh.table.columns)
-    fill_node=tcPr.xpath('./a:solidFill/*')
-    fill=typst_color_expr(fill_node[0]) if fill_node else 'none'
-    # A table style can be materialized in the package, or be the built-in
-    # default style whose definition is intentionally omitted by PowerPoint.
-    style_cell=None
+    tcPr=cell._tc.tcPr
+    if tcPr is None:tcPr=cell._tc.get_or_add_tcPr()
+    parts=table_style_parts(properties,row_idx,col_idx,len(sh.table.rows),len(sh.table.columns))
+    fill_node,text_style=cell_paint(tcPr,table_style,accent,parts,table_fill_reference)
+    fill=typst_color_expr(fill_node,drawingml_tint=True) if fill_node is not None and fill_node is not False else 'none'
+    zones=[]
+    text_parts=[]
     if table_style is not None:
-        names=['wholeTbl']
-        if row_idx==0 and sh.table.first_row:names.append('firstRow')
-        elif banded and row_idx%2==1:names.append('band1H')
-        if col_idx==0 and sh.table.first_col:names.append('firstCol')
-        if col_idx==col_count-1 and sh.table.last_col:names.append('lastCol')
-        if row_idx==row_count-1 and sh.table.last_row:names.append('lastRow')
-        for name in names:
-            zone=table_style.xpath('./*[local-name()="'+name+'"]/*[local-name()="tcStyle"]')
-            if zone:style_cell=zone[0]
-            if zone and not fill_node:
-                sf=zone[0].xpath('./*[local-name()="fill"]/*[local-name()="solidFill"]/*')
-                if sf:fill=typst_color_expr(sf[0])
-                elif zone[0].xpath('./*[local-name()="fill"]/*[local-name()="noFill"]'):fill='none'
-    elif not fill_node and table_style is None:
-        # PowerPoint omits definitions of its built-in table styles. Approximate
-        # the default Medium 2 / Accent 1 style used when its id is in effect.
-        tbl=sh._element.xpath('.//a:tbl/a:tblPr')[0]
-        style_id=tbl.xpath('./a:tableStyleId')
-        style_id=[style_id[0].text] if style_id else []
-        default_id=TABLE_STYLES_ROOT.get('def') if TABLE_STYLES_ROOT is not None else None
-        if style_id and default_id and style_id[0]==default_id:
-            if row_idx==0 and sh.table.first_row:fill='rgb("'+table_style_color('accent1')+'")'
-            elif banded and row_idx%2==0:fill='rgb("'+table_style_color('accent1','<a:tint val="40000"/>')+'")'
-            else:fill='rgb("'+table_style_color('accent1','<a:tint val="20000"/>')+'")'
-    margin_x=(cell.margin_left+cell.margin_right)/(2*EMU)
-    margin_y=(cell.margin_top+cell.margin_bottom)/(2*EMU)
-    valign={1:'top',3:'center + horizon',4:'bottom'}.get(int(cell.vertical_anchor or 3),'center + horizon')
-    align=valign
+        for name in reversed(parts):
+            zones.extend((name,node) for node in xpath_ns(table_style, f'./a:{name}/a:tcStyle'))
+            text_parts.extend(xpath_ns(table_style, f'./a:{name}/a:tcTxStyle'))
+    style_color=resolve_color_node(text_style,drawingml_tint=True)
+    # DrawML cell margins apply to individual edges; averaging them can
+    # move text even in a centered cell (whose usable center changes).
+    margins=(('left',cell.margin_left),('right',cell.margin_right),
+             ('top',cell.margin_top),('bottom',cell.margin_bottom))
+    inset='('+', '.join(f'{side}:{value/EMU:.3f}pt' for side,value in margins)+')'
+    # Horizontal center and vertical horizon are independent Typst axes.
+    # Leaving the latter implicit loses explicit bottom anchoring.
+    valign={MSO_ANCHOR.MIDDLE:'horizon',MSO_ANCHOR.BOTTOM:'bottom'}.get(cell.vertical_anchor,'top')
+    align='left + '+valign
     paragraphs=[]
+    styles=[]
     for pa in cell.text_frame.paragraphs:
-        ha='center' if pa.alignment==PP_ALIGN.CENTER else 'right' if pa.alignment==PP_ALIGN.RIGHT else 'left'
-        align=ha+(' + horizon' if valign=='center + horizon' else '')
-        bits=[]
-        for run in pa.runs:
+        # Table cells use their own paragraph properties, not placeholder
+        # paragraph styles from the parent GraphicFrame.
+        local_par,presentation_par=table_paragraph_defaults(cell,pa)
+        sources=[('direct',ppr) for ppr in local_par]+[('presentation',ppr) for ppr in presentation_par]
+        style=resolve_paragraph_style(sources,pa.level)
+        fields=[]
+        for attribute,key in (('line_spacing','line'),('space_before','before'),('space_after','after')):
+            prop=getattr(style,attribute)
+            if prop is not None:
+                fields.extend((f'{key}-kind:{stylize(prop.value.kind)}', f'{key}-value:{prop.value.value:.3f}'))
+        ha=style.alignment.value if style.alignment else 'left'
+        align=('left' if ha=='justify' else ha)+' + '+valign
+        source_lines=[[]]
+        sizes=[]
+        local_defaults=[node for ppr in local_par for node in xpath_ns(ppr,'./a:defRPr')]
+        presentation_defaults=[node for ppr in presentation_par for node in xpath_ns(ppr,'./a:defRPr')]
+        runs=iter(pa.runs)
+        for item in pa._p:
+            tag=etree.QName(item).localname
+            # python-pptx exposes a:br in paragraph.text but not paragraph.runs.
+            # Emit it in source order without flattening editable text runs.
+            if tag=='br':
+                source_lines.append([])
+                continue
+            if tag!='r':
+                continue
+            run=next(runs)
             if not run.text:continue
-            font=font_mapping(run.font.name)
-            size=run.font.size.pt if run.font.size else 14.0
-            color=color_of(run) or TEXT_FALLBACK
-            bold='bold' if run.font.bold else 'regular'
-            italic=run.font.italic
-            for j,line in enumerate(run.text.replace('\v','\n').split('\n')):
-                if line:
-                    bits.append(f'#text(font: {typst_font_fallback(font)}, size: {size:.2f}pt, weight: "{bold}", fill: rgb("{color}"), '+('style: "italic", ' if italic else '')+f'{stylize(line)})')
-                if j<len(run.text.replace('\v','\n').split('\n'))-1:bits.append('#linebreak()')
-        paragraphs.append(''.join(bits))
-    body='#parbreak()'.join(paragraphs)
-    stroke='none'
-    # Respect direct cell edge lines. Missing edges use a light, thin gridline.
+            font,cs_font,lang,size,bold,italic=table_run_format(run,local_defaults,presentation_defaults,text_parts)
+            font_expr=table_font_expression(font,cs_font)
+            language=''
+            if lang and re.fullmatch(r'[a-z]{2,3}(?:-[a-z]{2})?',lang,re.I):
+                language_parts=lang.split('-')
+                language='lang: '+stylize(language_parts[0].lower())+', '
+                if len(language_parts)>1:
+                    language+='region: '+stylize(language_parts[1].upper())+', '
+
+            sizes.append(size)
+            direct=xpath_ns(run._r,'./a:rPr/a:solidFill/*')
+            local_color=next((nodes[0] for node in local_defaults if
+                              (nodes:=xpath_ns(node,'./a:solidFill/*'))),None)
+            presentation_color=next((nodes[0] for node in presentation_defaults if
+                                     (nodes:=xpath_ns(node,'./a:solidFill/*'))),None)
+            color=(resolve_color_node(direct[0] if direct else local_color,drawingml_tint=True)
+                   or style_color or resolve_color_node(presentation_color,drawingml_tint=True)
+                   or TEXT_FALLBACK)
+            for index,part in enumerate(run.text.replace('\v','\n').split('\n')):
+                if index:source_lines.append([])
+                if part:source_lines[-1].append((part,font_expr,size,bold,italic,color,language))
+        end_style=xpath_ns(pa._p,'./a:endParaRPr')+local_defaults+presentation_defaults
+        default_size=next((size for node in end_style if (size:=oxml_size(node)) is not None),18.0)
+        preview_size=max(sizes,default=default_size)
+        styles.append((fields,preview_size,ha))
+        exact=style.line_spacing is not None and style.line_spacing.value.kind=='points'
+        editable_lines=[]
+        for source_line in source_lines:
+            line_size=max((run[2] for run in source_line),default=preview_size)
+            editable_runs=[]
+            for part,font_expr,size,bold,italic,color,language in source_line:
+                # A fixed-height source line uses one box based on its
+                # largest run. Automatic/percent spacing grows per run.
+                metric_size=line_size if exact else size
+                edges=''
+                if 0 < metric_size != preview_size:
+                    pitch=typst_target_pitch(style,metric_size)
+                    descent=.2*metric_size
+                    edges=f'top-edge: {pitch-descent:.3f}pt, bottom-edge: {-descent:.3f}pt, '
+                editable_runs.append(f'#text({edges}font: {font_expr}, size: {size:.2f}pt, weight: "{bold}", fill: rgb("{color}"), {language}'+('style: "italic", ' if italic else '')+f'{stylize(part)})')
+            editable_lines.append(''.join(editable_runs))
+        paragraphs.append('#linebreak()'.join(editable_lines))
+    if any(paragraphs):
+        body=''.join(
+            f'#PptxCellParagraph(font-size:{size:.3f}pt, align:{stylize(ha)}, '
+            f'first:{str(index==0).lower()}, last:{str(index==len(paragraphs)-1).lower()}'
+            + (', '+', '.join(fields) if fields else '') + f')[{content}]'
+            for index, (content,(fields,size,ha)) in enumerate(zip(paragraphs,styles)))
+    else:
+        body='#parbreak()'.join(paragraphs)
     edges=[]
     edge_names={'left':'lnL','right':'lnR','top':'lnT','bottom':'lnB'}
     for side,tag in edge_names.items():
-        edge=tcPr.xpath('./a:'+tag)
-        if not edge and style_cell is not None:
-            edge=style_cell.xpath('./*[local-name()="tcBdr"]/*[local-name()="'+side+'"]')
-        if edge:
-            nofill=edge[0].xpath('./*[local-name()="noFill"] | ./*[local-name()="solidFill"]/*[local-name()="noFill"]')
-            if nofill:edges.append(side+': none');continue
-            col=edge[0].xpath('./*[local-name()="solidFill"]/*')
-            color=resolve_color_node(col[0],'#FFFFFF') if col else '#FFFFFF'
-            line=edge[0].xpath('./*[local-name()="ln"]')
-            weight=(float(line[0].get('w','6350'))/EMU) if line else 0.5
-            edges.append(side+f': {weight:.3f}pt + rgb("{color}")')
-        else:edges.append(side+': 0.5pt + rgb("#FFFFFF")')
+        value=table_cell_border(tcPr,tag,side,zones,row_idx,col_idx,
+                                len(sh.table.rows),len(sh.table.columns),rowspan,colspan)
+        if value is None and accent:
+            # Medium Style 2 uses a one-point light-theme grid.
+            value='1pt + '+typst_color_expr(scheme_color('lt1'))
+        edges.append(f'{side}: '+(value if value is not None else '0.5pt + rgb("#FFFFFF")'))
     stroke='('+', '.join(edges)+')'
-    return f'table.cell(fill:{fill},stroke:{stroke},inset:(x:{margin_x:.3f}pt,y:{margin_y:.3f}pt),align:{align})[{body}]'
+    return f'table.cell(fill:{fill},stroke:{stroke},inset:{inset},align:{align})[{body}]'
 
 def normalize_table_row_heights(frame_height, row_heights):
     """Fit source row proportions to the PPTX table frame when OOXML is stale."""
@@ -1009,34 +1183,26 @@ def normalize_table_row_heights(frame_height, row_heights):
     return heights
 
 
-def typst_table(sh):
+def typst_table(sh, origins):
     tbl=sh._element.xpath('.//a:tbl')[0]
     tblpr=tbl.xpath('./a:tblPr')[0]
-    style_id=tblpr.xpath('./a:tableStyleId')
-    style_id=[style_id[0].text] if style_id else []
-    table_style=None
-    if style_id and TABLE_STYLES_ROOT is not None:
-        found=TABLE_STYLES_ROOT.xpath('./*[local-name()="tblStyle"][@styleId="'+style_id[0]+'"]')
-        if found:table_style=found[0]
+    table_style,accent=table_style_definition(tblpr,TABLE_STYLES_ROOT)
     widths=[c.width/EMU for c in sh.table.columns]
     heights=[r.height/EMU for r in sh.table.rows]
     frame_height=float(sh.height)/EMU
     heights=normalize_table_row_heights(frame_height,heights)
     column_expr='('+', '.join(f'{w:.3f}pt' for w in widths)+')'
     row_expr='('+', '.join(f'{h:.3f}pt' for h in heights)+')'
-    banded=tblpr.get('bandRow') in ('1','true') or sh.table.horz_banding
     cells=[]
-    for ri in range(len(sh.table.rows)):
-        for ci in range(len(sh.table.columns)):
-            cells.append(table_cell_typst(sh,ri,ci,sh.table.cell(ri,ci),table_style,banded))
+    merged=any(rowspan>1 or colspan>1 for _,_,rowspan,colspan in origins)
+    for ri,ci,rowspan,colspan in origins:
+        rendered=table_cell_typst(sh,ri,ci,sh.table.cell(ri,ci),tblpr,table_style,accent,rowspan,colspan)
+        if merged:
+            rendered=rendered.replace('table.cell(',
+                f'table.cell(x:{ci},y:{ri},colspan:{colspan},rowspan:{rowspan},',1)
+        cells.append(rendered)
     return (f'table(columns:{column_expr},rows:{row_expr},gutter:0pt,stroke:none,'+
             ',\n  '.join(cells)+')')
-
-def table_has_spans(sh):
-    """Merged cells need colspan/rowspan mapping and are not flattened silently."""
-    cells=sh._element.xpath('.//a:tbl/a:tr/a:tc')
-    return any(tc.xpath('./a:tcPr[@gridSpan or @rowSpan or @hMerge or @vMerge]') for tc in cells)
-
 
 TEXT_FALLBACK='#111111'
 registered={}; media_contents={}; media_uses=defaultdict(list); manifest=[]; counts=Counter(); vector_assets={}; compatible_media={}; media_warnings=[]
@@ -1906,12 +2072,24 @@ for slide_no,slide in enumerate(prs.slides,1):
                     counts['smartart_placements']+=1
                     sm['placements'].append(obj)
                     continue
-            if getattr(sh,'has_table',False) and not table_has_spans(sh):
-                table=typst_table(sh)
+            if getattr(sh,'has_table',False):
+                try:
+                    origins=source_spans(sh.table)
+                except ValueError as exc:
+                    obj.update(type='unsupported',unsupported_kind='invalid_table_grid',warning=str(exc))
+                    counts['unsupported_placements']+=1
+                    sm['placements'].append(obj)
+                    continue
+                table=typst_table(sh,origins)
                 lines.append(f'{indent}// Editable PowerPoint table: {typst_comment(sh.name)}')
                 lines.append(typst_place(pl['x']-origin[0],pl['y']-origin[1],table,pl['rotation'],indent,
                                          source_object_key(sm,sh.shape_id)))
                 obj.update(type='table',rows=len(sh.table.rows),columns=len(sh.table.columns))
+                merges=[{'row':r,'column':c,'rowspan':rs,'colspan':cs}
+                        for r,c,rs,cs in origins if rs>1 or cs>1]
+                if merges:
+                    obj['merged_cells']=merges
+                    counts['table_merge_origins']+=len(merges)
                 counts['table_placements']+=1
                 sm['placements'].append(obj)
                 continue
@@ -2209,6 +2387,9 @@ for slide_no,slide in enumerate(prs.slides,1):
 
 master_lines=[line for decl in master_declarations.values() for line in [decl[0],*decl[1]]]
 layout_lines=[line for decl in layout_declarations.values() for line in [decl[0],*decl[1]]]
+if any('#PptxCellParagraph(' in chunk for chunk in master_lines+layout_lines+slide_sources):
+    shutil.copy(Path(__file__).with_name('table_paragraph.typ'), OUT/'table_paragraph.typ')
+    preamble.insert(3, '#import "table_paragraph.typ": PptxCellParagraph')
 (OUT/'main.typ').write_text('\n'.join(preamble+master_lines+layout_lines+slide_sources),encoding='utf8')
 for owner in [*master_manifest,*layout_manifest,*manifest]:
     for placement in owner.get('placements',[]):

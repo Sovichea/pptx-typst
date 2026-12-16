@@ -172,7 +172,27 @@
   let vertical = if anchor == "center" { horizon } else if anchor == "bottom" { bottom } else { top }
   box(width: width, height: height, fill: background)[
     #pad(left: margin-left, right: margin-right, top: margin-top, bottom: margin-bottom)[
-      #text(font: font, size: size * font-scale, fill: fill, weight: weight)[#align(left + vertical)[#body]]
+      #context {
+        // Only simple frames get Office's first and last line edges. Existing
+        // multi-paragraph and bullet layout already controls its own spacing.
+        let adjust = paragraphs.len() == 1 and paragraphs.first().bullet == none and not paragraphs.first().text.contains("\n")
+        if not adjust {
+          text(font: font, size: size * font-scale, fill: fill, weight: weight)[#align(left + vertical)[#body]]
+        } else {
+          let item = paragraphs.first()
+          let runs = item.runs
+          let px = (if runs.len() == 0 { size } else {
+            runs.map(r => if r.size == none { size } else { r.size }).fold(0pt, calc.max)
+          }) * font-scale
+          let cap = measure(text(font: font, size: px, top-edge: "cap-height", bottom-edge: "baseline")[H]).height
+          let pitch = item.at("target-pitch",default: none)
+          let pitch = if pitch == none { 1.2 * px } else { pitch }
+          let descent = 0.2 * px
+          text(font: font, size: size * font-scale, fill: fill, weight: weight)[
+            #align(left + vertical)[#pad(top: calc.max(0pt, pitch - descent - cap), bottom: descent)[#body]]
+          ]
+        }
+      }
     ]
   ]
 }

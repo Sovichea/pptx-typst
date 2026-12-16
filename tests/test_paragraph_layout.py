@@ -234,23 +234,25 @@ def test_ordinary_text_and_placeholder_share_spacing_and_roundtrip(tmp_path: Pat
             with pymupdf.open(pdf_path) as rendered:
                 assert len(rendered) == 2
 
-                def first_line_origins(page):
-                    return [tuple(span["origin"]) for block in page.get_text("dict")["blocks"]
-                            if "lines" in block for line in block["lines"] for span in line["spans"]
-                            if span["text"] == "First line"]
+                def text_origins(page, value):
+                    # Extractors may join a leading separator space to the first
+                    # span after a bullet. Match visible letters, not span boundaries.
+                    origins = []
+                    for block in page.get_text("rawdict")["blocks"]:
+                        for line in block.get("lines", []):
+                            chars = [char for span in line["spans"] for char in span["chars"]]
+                            match = "".join(char["c"] for char in chars).find(value)
+                            if match >= 0:
+                                origins.append(tuple(chars[match]["origin"]))
+                    return origins
 
-                paired_origins = first_line_origins(rendered[0])
-                ordinary_origin = first_line_origins(rendered[1])
+                paired_origins = text_origins(rendered[0], "First line")
+                ordinary_origin = text_origins(rendered[1], "First line")
                 assert len(paired_origins) == 2 and len(ordinary_origin) == 1
                 assert all(abs(left - right) < 0.01
                            for left, right in zip(paired_origins[0], ordinary_origin[0]))
                 assert all(abs(left - right) < 0.01
                            for left, right in zip(paired_origins[1], ordinary_origin[0]))
-
-                def text_origins(page, value):
-                    return [tuple(span["origin"]) for block in page.get_text("dict")["blocks"]
-                            if "lines" in block for line in block["lines"] for span in line["spans"]
-                            if span["text"] == value]
 
                 paired_paragraph_origins = text_origins(rendered[0], "Second paragraph")
                 ordinary_paragraph_origins = text_origins(rendered[1], "Second paragraph")

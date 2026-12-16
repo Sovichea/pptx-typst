@@ -11,6 +11,7 @@ import sys
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE, MSO_SHAPE_TYPE
+from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Pt
 from pptx.oxml.xmlchemy import OxmlElement
 
@@ -43,6 +44,63 @@ def test_table_rows_retain_source_frame_height_and_proportions(tmp_path: Path) -
     convert_forward(source, project)
     typst_source = (project / "main.typ").read_text(encoding="utf-8")
     assert "rows:(20.000pt, 20.000pt, 20.000pt, 20.000pt)" in typst_source
+
+
+def test_table_cell_geometry_retains_four_insets_and_independent_anchors(tmp_path: Path) -> None:
+    source = tmp_path / "operations-kpi.pptx"
+    project = tmp_path / "typst-project"
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    table = slide.shapes.add_table(3, 3, Pt(24), Pt(40), Pt(660), Pt(330)).table
+    for row, anchor in enumerate((MSO_ANCHOR.TOP, MSO_ANCHOR.MIDDLE, MSO_ANCHOR.BOTTOM)):
+        for col, alignment in enumerate((PP_ALIGN.LEFT, PP_ALIGN.CENTER, PP_ALIGN.RIGHT)):
+            cell = table.cell(row, col)
+            cell.margin_left, cell.margin_right = Pt(26), Pt(2)
+            cell.margin_top, cell.margin_bottom = Pt(18), Pt(4)
+            if (row, col) != (0, 0):  # Exercise the OOXML default top anchor too.
+                cell.vertical_anchor = anchor
+            paragraph = cell.text_frame.paragraphs[0]
+            paragraph.alignment = alignment
+            first = paragraph.add_run()
+            first.text = f"KPI {row * 3 + col + 1}"
+            first.font.size = Pt(20.5)
+            first.font.name = "Liberation Sans"
+            if (row, col) == (0, 0):
+                paragraph.add_line_break()
+                second = paragraph.add_run()
+                second.text = "Weekly target"
+                second.font.size = Pt(14)
+                subparagraph = cell.text_frame.add_paragraph()
+                subparagraph.add_run().text = "Next period"
+    deck.save(source)
+
+    convert_forward(source, project)
+    generated = (project / "main.typ").read_text(encoding="utf-8")
+    inset = "inset:(left:26.000pt, right:2.000pt, top:18.000pt, bottom:4.000pt)"
+    for vertical in ("top", "horizon", "bottom"):
+        for horizontal in ("left", "center", "right"):
+            assert f"{inset},align:{horizontal} + {vertical}" in generated
+    assert 'size: 20.50pt' in generated
+    assert '"KPI 1")#linebreak()#text' in generated
+    assert '"Weekly target")]#PptxCellParagraph(' in generated
+    run_typst(
+        ["typst-py", "compile", "main.typ", "output.pdf"], cwd=project,
+        check=True, capture_output=True, text=True, timeout=120,
+    )
+    assert (project / "output.pdf").stat().st_size > 0
+
+    roundtrip = tmp_path / "operations-kpi-roundtrip.pptx"
+    assert typst_to_pptx(project / "main.typ", roundtrip)["tables"] == 1
+    returned = next(s.table for s in Presentation(roundtrip).slides[0].shapes if s.has_table)
+    for row, anchor in enumerate((MSO_ANCHOR.TOP, MSO_ANCHOR.MIDDLE, MSO_ANCHOR.BOTTOM)):
+        for col, alignment in enumerate((PP_ALIGN.LEFT, PP_ALIGN.CENTER, PP_ALIGN.RIGHT)):
+            cell = returned.cell(row, col)
+            assert tuple(getattr(cell, f"margin_{side}").pt for side in ("left", "right", "top", "bottom")) == (26, 2, 18, 4)
+            assert cell.vertical_anchor == anchor
+            assert cell.text_frame.paragraphs[0].alignment == alignment
+            assert cell.text_frame.paragraphs[0].runs[0].font.size.pt == 20.5
+            assert cell.text_frame.paragraphs[0].runs[0].font.name == "Liberation Sans"
+    assert returned.cell(0, 0).text == "KPI 1\vWeekly target\nNext period"
 
 
 def test_theme_fill_reference_is_resolved_to_native_vector_color(tmp_path: Path) -> None:

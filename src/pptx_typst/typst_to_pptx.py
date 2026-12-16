@@ -15,6 +15,8 @@ from pptx.enum.shapes import MSO_SHAPE, MSO_CONNECTOR
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.oxml.ns import qn
+from .table_spans import target_spans
+from .table_styles import KHMER_COVERAGE, table_font_families
 
 PX_PER_PT = 1.0
 NUM = r'[-+]?\d+(?:\.\d+)?'
@@ -197,7 +199,23 @@ def viewport(child):
     return w,h,dx,dy
 
 
-def text_runs(child):
+def table_script_fonts(expression):
+    """Recover the explicit Khmer coverage form emitted by the table importer."""
+    if not expression.startswith('(') or not expression.endswith(')'):
+        return None
+    items=argsplit(expression[1:-1])
+    if len(items)<2 or not items[0].startswith('(') or not items[0].endswith(')'):
+        return None
+    descriptor=kwargs(items[0][1:-1])
+    covers=descriptor.get('covers','')
+    if not covers.startswith('regex(') or not covers.endswith(')') or txt_decode(covers[6:-1])!=KHMER_COVERAGE:
+        return None
+    if 'name' not in descriptor or not items[1].startswith('"'):
+        return None
+    return txt_decode(items[1]),txt_decode(descriptor['name'])
+
+
+def text_runs(child, *, table_run=False):
     out=[]
     # Starter-module calls such as ``child: PptxText(...)`` are ordinary
     # function expressions and therefore have no leading Typst markup ``#``.
@@ -224,6 +242,20 @@ def text_runs(child):
         font_names=re.findall(r'"([^"]+)"',a.get('font','"Aptos"')) or ['Aptos']
         cs_font=font_names[0]
         latin_font=font_names[-1]
+        # Imported table runs append this family as a Typst rendering fallback,
+        # not a request to replace the primary PowerPoint Latin typeface.
+        lang=None
+        if table_run:
+            script_fonts=table_script_fonts(a.get('font',''))
+            if script_fonts:
+                latin_font,cs_font=script_fonts
+            elif (tuple(font_names)==table_font_families(cs_font)
+                  or (len(font_names)==2 and latin_font=='Libertinus Serif')):
+                latin_font=cs_font
+            language=txt_decode(a.get('lang',''))
+            region=txt_decode(a.get('region',''))
+            if language:
+                lang=language+('-'+region if region else '')
         weight=txt_decode(a.get('weight','"regular"')).lower()
         black=weight=='black'
         if black and not latin_font.endswith(' Black'):
@@ -231,7 +263,7 @@ def text_runs(child):
         out.append(dict(text=content,font=latin_font,cs_font=cs_font,latin_font=latin_font,
                         size=length(a.get('size'),20),color=simple_color(a.get('fill')),
                         bold='bold' in weight and not black,black=black,
-                        italic='italic' in a.get('style','').lower()))
+                        italic='italic' in a.get('style','').lower(),lang=lang))
     return out
 
 
@@ -522,57 +554,274 @@ def table_cells(raw):
         else:return None
         cells.append((style,body))
     def values(name):
-        return [length(v) for v in re.findall(NUM+r'\s*(?:pt|mm|cm|in)?',args.get(name,''))]
+        raw=args.get(name,'').strip()
+        items=argsplit(raw[1:-1]) if raw.startswith('(') and raw.endswith(')') else [raw]
+        result=[]
+        for item in items:
+            if (match:=_TABLE_WIDTH.fullmatch(item)) is None:
+                return []
+            result.append(float(match[1])*_TABLE_UNITS[match[2]])
+        return result
     cols=values('columns');rows=values('rows')
-    if not cells or not cols or not rows or len(cells)!=len(cols)*len(rows):return None
-    return cols,rows,cells
+    if not cells or not cols or not rows:return None
+    for argument in ('gutter','column-gutter','row-gutter'):
+        if argument in args:
+            match=_TABLE_WIDTH.fullmatch(args[argument])
+            if match is None or float(match[1])!=0:
+                return None
+    return cols,rows,cells,args
+
+
+def table_insets(value, inherited):
+    """Resolve the static Typst sides syntax without positional guessing."""
+    if value is None or value.strip() == 'auto':
+        return inherited
+    value = value.strip()
+    units = {'pt': 1.0, 'mm': 72 / 25.4, 'cm': 72 / 2.54, 'in': 72.0}
+
+    def absolute(v, fallback):
+        match = re.fullmatch(f'({NUM})\\s*(pt|mm|cm|in)', v)
+        if not match:
+            return fallback
+        return max(0.0, float(match.group(1)) * units[match.group(2)])
+
+    if not (value.startswith('(') and value.endswith(')')):
+        return tuple(absolute(value, fallback) for fallback in inherited)
+    sides = kwargs(value[1:-1])
+    keys = (('left','x'),('right','x'),('top','y'),('bottom','y'))
+    return tuple(absolute(sides.get(side, sides.get(axis, sides.get('rest', ''))), fallback)
+                 for (side, axis), fallback in zip(keys, inherited))
+
+
+def table_paragraph_runs(body):
+    """Read editable text and breaks from the static table body subset."""
+    marker = re.compile(r'(?<!\\)#(?P<kind>text\(|linebreak\(\)|parbreak\(\))')
+    paragraph = []
+    cursor = 0
+
+    def add_plain(value, *, before_break=False):
+        if re.search(r'(?<!\\)#\w+\(', value):
+            return
+        value = re.sub(r'\s+', ' ', value)
+        value = re.sub(r'\\([@#$\[\]\\])', r'\1', value)
+        if before_break:
+            value = value.rstrip()
+        if not paragraph or paragraph[-1] is None:
+            value = value.lstrip()
+        if value:
+            paragraph.append({'text': value})
+
+    while match := marker.search(body, cursor):
+        kind = match.group('kind')
+        add_plain(body[cursor:match.start()], before_break=kind != 'text(')
+        cursor = match.end()
+        if kind == 'parbreak()':
+            yield paragraph
+            paragraph = []
+        elif kind == 'linebreak()':
+            paragraph.append(None)
+        else:
+            _, end = balanced(body, cursor - 1)
+            block = re.match(r'\s*\[', body[end:])
+            if block:
+                start = end + block.end() - 1
+                _, end = balanced(body, start, '[', ']')
+            for run in text_runs(body[match.start():end], table_run=True):
+                for index, value in enumerate(run['text'].split('\n')):
+                    if index:
+                        paragraph.append(None)
+                    if value:
+                        paragraph.append(dict(run, text=value))
+            cursor = end
+    add_plain(body[cursor:], before_break=True)
+    yield paragraph
+
+
+def table_column_value(value, column):
+    """Expand a literal Typst column array; scalar values remain uniform."""
+    if value.startswith('(') and value.endswith(')'):
+        values=kwargs(value[1:-1])
+        items=values.get('_pos',[])
+        if items and len(values)==1:
+            return items[column%len(items)]
+    return value
+
+
+def table_edge_value(value, side, inherited):
+    """Resolve a scalar stroke or a partial sides dictionary."""
+    if value is None or value=='auto':
+        return inherited
+    if value.startswith('(') and value.endswith(')'):
+        sides=kwargs(value[1:-1])
+        axis='x' if side in ('left','right') else 'y'
+        return sides.get(side,sides.get(axis,sides.get('rest',inherited)))
+    return value
+
+
+_TABLE_RGB = re.compile(r'rgb\(\s*"#(?:[A-Fa-f0-9]{6}|[A-Fa-f0-9]{8})"\s*\)')
+_TABLE_WIDTH = re.compile(r'([-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*(pt|mm|cm|in)')
+_TABLE_UNITS={'pt':1.0,'mm':72/25.4,'cm':72/2.54,'in':72.0}
+
+
+# Typst's preset sRGB values differ from CSS (for example, 'blue').
+_TABLE_PRESET_COLORS={
+    'black':'000000','gray':'AAAAAA','silver':'DDDDDD','white':'FFFFFF',
+    'navy':'001F3F','blue':'0074D9','aqua':'7FDBFF','teal':'39CCCC','eastern':'239DAD',
+    'purple':'B10DC9','fuchsia':'F012BE','maroon':'85144B','red':'FF4136','orange':'FF851B',
+    'yellow':'FFDC00','olive':'3D9970','green':'2ECC40','lime':'01FF70',
+}
+
+
+def table_color(value):
+    if value in COLOR_ALIASES or _TABLE_RGB.fullmatch(value):
+        return simple_color_alpha(value)
+    name=value.removeprefix('color.')
+    if name in _TABLE_PRESET_COLORS:
+        return tuple(bytes.fromhex(_TABLE_PRESET_COLORS[name])),1.0
+    return None
+
+
+def add_table_edge(tc_pr, tag, value):
+    """Write a literal cell border before the fill per CT_TableCellProperties."""
+    edge=OxmlElement('a:'+tag)
+    width=1.0
+    pigment='black'
+    if value!='none':
+        tokens=[token.strip() for token in value.split('+')]
+        widths=[_TABLE_WIDTH.fullmatch(token) for token in tokens]
+        paints=[token for token in tokens if table_color(token) is not None]
+        widths=[match for match in widths if match]
+        if len(widths)>1 or len(paints)>1 or len(widths)+len(paints)!=len(tokens):
+            return False
+        if widths:
+            width=float(widths[0][1])*_TABLE_UNITS[widths[0][2]]
+        if paints:
+            pigment=paints[0]
+    if value=='none' or width<=0:
+        edge.append(OxmlElement('a:noFill'))
+    else:
+        color,opacity=table_color(pigment)
+        edge.set('w',str(round(width*12700)))
+        fill=OxmlElement('a:solidFill')
+        color_node=OxmlElement('a:srgbClr')
+        color_node.set('val',''.join(f'{c:02X}' for c in color))
+        if opacity<.99999:
+            alpha=OxmlElement('a:alpha')
+            alpha.set('val',str(round(opacity*100000)))
+            color_node.append(alpha)
+        fill.append(color_node)
+        edge.append(fill)
+    # Existing lines are appended in OOXML order: left, right, top, bottom.
+    index=sum(el.tag in (qn('a:lnL'),qn('a:lnR'),qn('a:lnT'),qn('a:lnB')) for el in tc_pr)
+    tc_pr.insert(index,edge)
+    return True
+
+
+
+def table_cell_paragraphs(body):
+    """Read explicit paragraph wrappers, or the original unwrapped cell syntax."""
+    remaining=body.strip()
+    entries=[]
+    while remaining:
+        match=re.match(r'#PptxCellParagraph\(',remaining)
+        if not match:
+            break
+        props,end=balanced(remaining,match.end()-1)
+        rest=remaining[end:].lstrip()
+        if not rest.startswith('['):
+            break
+        content,end=balanced(rest,0,'[',']')
+        entries.append((kwargs(props),list(table_paragraph_runs(content))))
+        remaining=rest[end:].strip()
+    if entries and not remaining and all(len(parts)==1 for _,parts in entries):
+        return [(record,parts[0]) for record,parts in entries]
+    return [({},items) for items in table_paragraph_runs(body)]
 
 
 def add_table(slide,child,x,y,rot,audit,slide_num):
     parsed=table_cells(child)
     if not parsed:return False
-    cols,rows,cells=parsed
-    if any(v<=0 for v in cols+rows):return False
+    cols,rows,cells,args=parsed
+    if any(not math.isfinite(v) or v<=0 for v in cols+rows):return False
+    try:
+        origins=target_spans(cells,len(rows),len(cols))
+    except ValueError as exc:
+        show_unsupported(audit,'invalid_table_grid',str(exc),slide_num)
+        return True
     total_w=sum(cols);total_h=sum(rows)
     shape=slide.shapes.add_table(len(rows),len(cols),Pt(x),Pt(y),Pt(total_w),Pt(total_h))
     table=shape.table
+    # python-pptx adds header/banding effects by default. The Typst IR, not
+    # that theme, controls paint and cell text for reconstructed tables.
+    table.first_row=table.last_row=table.first_col=table.last_col=False
+    table.horz_banding=table.vert_banding=False
     for i,w in enumerate(cols):table.columns[i].width=Pt(w)
     for i,h in enumerate(rows):table.rows[i].height=Pt(h)
-    for idx,(style,body) in enumerate(cells):
-        cell=table.cell(idx//len(cols),idx%len(cols))
-        fill=style.get('fill','none')
+    for row,col,rowspan,colspan,style,body in origins:
+        cell=table.cell(row,col)
+        if rowspan>1 or colspan>1:
+            cell.merge(table.cell(row+rowspan-1,col+colspan-1))
+        fill=style.get('fill','auto')
+        if fill=='auto':
+            fill=table_column_value(args.get('fill','none'),col)
         if fill=='none':cell.fill.background()
-        else:
-            color,opacity=simple_color_alpha(fill)
+        elif (parsed_fill:=table_color(fill)) is not None:
+            color,opacity=parsed_fill
             cell.fill.solid();cell.fill.fore_color.rgb=RGBColor(*color)
             if opacity<.99999:
                 solid_fill=cell._tc.get_or_add_tcPr().xpath('./a:solidFill')
                 srgb=solid_fill[0].xpath('./a:srgbClr') if solid_fill else []
                 if srgb:
                     alpha=OxmlElement('a:alpha');alpha.set('val',str(round(opacity*100000)));srgb[0].append(alpha)
-        inset=style.get('inset','')
-        vals=[length(v) for v in re.findall(NUM+r'\s*pt',inset)]
-        if vals:
-            mx=vals[0];my=vals[1] if len(vals)>1 else mx
-            cell.margin_left=cell.margin_right=Pt(mx);cell.margin_top=cell.margin_bottom=Pt(my)
-        align=style.get('align','left')
-        cell.text_frame.paragraphs[0].alignment=(PP_ALIGN.RIGHT if 'right' in align else PP_ALIGN.CENTER if 'center' in align else PP_ALIGN.LEFT)
-        cell.vertical_anchor=MSO_ANCHOR.MIDDLE if ('horizon' in align or 'center' in align) else MSO_ANCHOR.BOTTOM if 'bottom' in align else MSO_ANCHOR.TOP
-        tf=cell.text_frame;tf.clear();tf.word_wrap=True;p=tf.paragraphs[0]
-        for item in text_runs(body):
-            r=p.add_run();r.text=item['text'];r.font.name=item['font'];r.font.size=Pt(item['size']);r.font.bold=item['bold'];r.font.color.rgb=RGBColor(*item['color'])
-        stroke=style.get('stroke','')
+        else:
+            cell.fill.background()
+            show_unsupported(audit,'table_fill_expression',fill,slide_num)
+        insets=table_insets(style.get('inset'), table_insets(args.get('inset'), (5.0,)*4))
+        for side, value in zip(('left','right','top','bottom'), insets):
+            setattr(cell,f'margin_{side}',Pt(value))
+        align=style.get('align','auto')
+        if align=='auto':
+            align=args.get('align','auto')
+        components={part.strip() for part in align.split('+')}
+        horizontal=PP_ALIGN.RIGHT if 'right' in components else PP_ALIGN.CENTER if 'center' in components else PP_ALIGN.LEFT
+        cell.vertical_anchor=MSO_ANCHOR.MIDDLE if 'horizon' in components else MSO_ANCHOR.BOTTOM if 'bottom' in components else MSO_ANCHOR.TOP
+        tf=cell.text_frame;tf.clear();tf.word_wrap=True
+        for index, (paragraph_style, items) in enumerate(table_cell_paragraphs(body)):
+            p=tf.paragraphs[0] if index==0 else tf.add_paragraph()
+            p.alignment=horizontal
+            if paragraph_style:
+                apply_paragraph_properties(p,paragraph_style,allow_inherited=True)
+            for item in items:
+                if item is None:
+                    p.add_line_break()
+                    continue
+                r=p.add_run();r.text=item['text']
+                if 'size' not in item:
+                    r.font.size=Pt(11)  # Typst's default text size for plain cell content.
+                    r.font.color.rgb=RGBColor(0,0,0)
+                    continue
+                set_run_typeface(r,item['latin_font'],item['cs_font'],item['bold'],item['italic'])
+                if item.get('lang'):
+                    r._r.get_or_add_rPr().set('lang',item['lang'])
+                r.font.size=Pt(item['size']);r.font.color.rgb=RGBColor(*item['color'])
+        audit['text_content'].append(tf.text)
+        stroke=table_column_value(args.get('stroke','1pt + black'),col)
         for side,tag in (('left','lnL'),('right','lnR'),('top','lnT'),('bottom','lnB')):
-            found=re.search(side+r'\s*:\s*(none|'+NUM+r'pt\s*\+\s*rgb\("#[\da-fA-F]{6}"\))',stroke)
-            if not found or found.group(1)=='none':continue
-            width=length(found.group(1),.5);col=re.search(r'#[\da-fA-F]{6}',found.group(1))
-            edge=OxmlElement('a:'+tag);edge.set('w',str(round(width*12700)))
-            sf=OxmlElement('a:solidFill');sc=OxmlElement('a:srgbClr');sc.set('val',col.group(0)[1:].upper());sf.append(sc);edge.append(sf)
-            cell._tc.get_or_add_tcPr().append(edge)
+            base=table_edge_value(stroke,side,'1pt + black')
+            value=table_edge_value(style.get('stroke'),side,base)
+            if not add_table_edge(cell._tc.get_or_add_tcPr(),tag,value):
+                show_unsupported(audit,'table_stroke_expression',value,slide_num)
+                add_table_edge(cell._tc.get_or_add_tcPr(),tag,'none')
     if abs(rot)>0.001:shape._element.xfrm.set('rot',str(round(rot*60000)))
     audit['tables']+=1
-    audit['items'].append({'slide':slide_num,'type':'table','x':round(x,2),'y':round(y,2),'w':round(total_w,2),'h':round(total_h,2),'rows':len(rows),'columns':len(cols),'rotation':round(rot,2)})
-    audit['text_content'].extend(''.join(r['text'] for r in text_runs(body)) for _,body in cells)
+    item={'slide':slide_num,'type':'table','x':round(x,2),'y':round(y,2),
+          'w':round(total_w,2),'h':round(total_h,2),'rows':len(rows),
+          'columns':len(cols),'rotation':round(rot,2)}
+    merges=[{'row':r,'column':c,'rowspan':rs,'colspan':cs}
+            for r,c,rs,cs,_,_ in origins if rs>1 or cs>1]
+    if merges:
+        item['merged_cells']=merges
+    audit['items'].append(item)
     return True
 
 
