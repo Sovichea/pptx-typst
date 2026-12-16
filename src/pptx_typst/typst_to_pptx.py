@@ -16,7 +16,7 @@ from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.oxml.ns import qn
 from .table_spans import target_spans
-from .table_styles import KHMER_COVERAGE
+from .table_styles import KHMER_COVERAGE, table_font_families
 
 PX_PER_PT = 1.0
 NUM = r'[-+]?\d+(?:\.\d+)?'
@@ -249,7 +249,8 @@ def text_runs(child, *, table_run=False):
             script_fonts=table_script_fonts(a.get('font',''))
             if script_fonts:
                 latin_font,cs_font=script_fonts
-            elif len(font_names)==2 and latin_font=='Libertinus Serif':
+            elif (tuple(font_names)==table_font_families(cs_font)
+                  or (len(font_names)==2 and latin_font=='Libertinus Serif')):
                 latin_font=cs_font
             language=txt_decode(a.get('lang',''))
             region=txt_decode(a.get('region',''))

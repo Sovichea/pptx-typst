@@ -19,7 +19,7 @@ import argparse
 from .pptx_geometry import shape_paths, preset_path
 from .pptx_mask import mask_image
 from .table_spans import source_spans
-from .table_styles import KHMER_COVERAGE, cell_paint, srgb_tint, table_style_definition, table_style_parts
+from .table_styles import KHMER_COVERAGE, cell_paint, scheme_color, srgb_tint, table_border_role, table_font_families, table_style_definition, table_style_parts
 from .media_compat import convert_metafile
 from .paragraph_layout import resolve_paragraph_style, typst_target_pitch, typst_spacing
 
@@ -958,26 +958,118 @@ def table_run_format(run, local, presentation, text_parts):
 
 
 def table_font_expression(latin, cs):
-    if not cs or cs==latin:
-        return typst_font_fallback(latin)
-    # A Khmer-only descriptor prevents a complex-script font that contains
-    # Latin glyphs from replacing the separately declared Latin face.
-    fallback='' if latin=='Libertinus Serif' else ', "Libertinus Serif"'
-    return f'((name:{stylize(cs)},covers:regex({stylize(KHMER_COVERAGE)})), {stylize(latin)}{fallback})'
+    choices=[stylize(family) for family in table_font_families(latin)]
+    if cs and cs!=latin:
+        # Khmer-only coverage stops the complex-script font from replacing
+        # the declared Latin face if its glyph set also supports Latin.
+        choices.insert(0,f'(name:{stylize(cs)},covers:regex({stylize(KHMER_COVERAGE)}))')
+    return '('+', '.join(choices)+',)' if len(choices)==1 else '('+', '.join(choices)+')'
 
 
-def table_cell_typst(sh, row_idx, col_idx, cell, properties, table_style, accent):
+TABLE_THEME_FORMATS={}
+
+
+def table_theme_formats():
+    if CURRENT_SLIDE is None:
+        return (),(),()
+    theme=owner_theme_part(CURRENT_SLIDE)
+    if theme is None:
+        return (),(),()
+    key=str(theme.partname)
+    if key not in TABLE_THEME_FORMATS:
+        root=etree.fromstring(theme.blob)
+        base='./a:themeElements/a:fmtScheme'
+        TABLE_THEME_FORMATS[key]=tuple(xpath_ns(root,f'{base}/a:{part}/*')
+                                      for part in ('fillStyleLst','bgFillStyleLst','lnStyleLst'))
+    return TABLE_THEME_FORMATS[key]
+
+
+def table_phclr(pigment, reference):
+    if etree.QName(pigment).localname!='schemeClr' or pigment.get('val')!='phClr':
+        return pigment
+    reference_colors=xpath_ns(reference,'./a:srgbClr | ./a:schemeClr | ./a:sysClr | ./a:prstClr')
+    if not reference_colors:
+        return None
+    color=deepcopy(reference_colors[0])
+    for transform in pigment:
+        color.append(deepcopy(transform))
+    return color
+
+
+def table_fill_reference(reference):
+    """Resolve a solid fillRef in the active slide theme, including phClr."""
+    try:
+        index=int(reference.get('idx','0'))
+    except (ValueError,TypeError):
+        return None
+    if index in (0,1000):
+        return False
+    if index<1:
+        return None
+    regular,background,_=table_theme_formats()
+    styles,index=(background,index-1001) if index>1000 else (regular,index-1)
+    if index>=len(styles):
+        return None
+    fill=styles[index]
+    name=etree.QName(fill).localname
+    if name=='noFill':
+        return False
+    if name!='solidFill' or not len(fill):
+        return None
+    return table_phclr(fill[0],reference)
+
+
+def table_border_expression(line, reference=None):
+    """Translate a direct or theme-referenced solid edge stroke."""
+    if xpath_ns(line,'./a:noFill'):
+        return 'none'
+    colors=xpath_ns(line,'./a:solidFill/*')
+    pigment=colors[0] if colors else None
+    if reference is not None and pigment is not None:
+        pigment=table_phclr(pigment,reference)
+    color=typst_color_expr(pigment,drawingml_tint=True) if pigment is not None else 'rgb("#FFFFFF")'
+    try:
+        weight=float(line.get('w','6350'))/EMU
+    except ValueError:
+        weight=.5
+    return f'{weight:.3f}pt + {color}' if weight>0 else 'none'
+
+
+def table_cell_border(tc_pr, tag, side, zones, row, col, rows, cols, rowspan, colspan):
+    direct=xpath_ns(tc_pr,'./a:'+tag)
+    if direct:
+        return table_border_expression(direct[0])
+    for name,zone in zones:
+        role=table_border_role(name,side,row,col,rows,cols,rowspan,colspan)
+        edge=xpath_ns(zone,f'./a:tcBdr/a:{role}/a:ln')
+        if edge:
+            return table_border_expression(edge[0])
+        refs=xpath_ns(zone,f'./a:tcBdr/a:{role}/a:lnRef')
+        if refs:
+            try:
+                index=int(refs[0].get('idx','0'))
+            except ValueError:
+                continue
+            if index==0:
+                return 'none'
+            _,_,lines=table_theme_formats()
+            if 1<=index<=len(lines):
+                return table_border_expression(lines[index-1],refs[0])
+    return None
+
+
+def table_cell_typst(sh, row_idx, col_idx, cell, properties, table_style, accent, rowspan, colspan):
     """Build an editable Typst table cell with source text and direct formatting."""
     tcPr=cell._tc.tcPr
     if tcPr is None:tcPr=cell._tc.get_or_add_tcPr()
     parts=table_style_parts(properties,row_idx,col_idx,len(sh.table.rows),len(sh.table.columns))
-    fill_node,text_style=cell_paint(tcPr,table_style,accent,parts)
+    fill_node,text_style=cell_paint(tcPr,table_style,accent,parts,table_fill_reference)
     fill=typst_color_expr(fill_node,drawingml_tint=True) if fill_node is not None and fill_node is not False else 'none'
     zones=[]
     text_parts=[]
     if table_style is not None:
         for name in reversed(parts):
-            zones.extend(xpath_ns(table_style, f'./a:{name}/a:tcStyle'))
+            zones.extend((name,node) for node in xpath_ns(table_style, f'./a:{name}/a:tcStyle'))
             text_parts.extend(xpath_ns(table_style, f'./a:{name}/a:tcTxStyle'))
     style_color=resolve_color_node(text_style,drawingml_tint=True)
     # DrawML cell margins apply to individual edges; averaging them can
@@ -1070,25 +1162,15 @@ def table_cell_typst(sh, row_idx, col_idx, cell, properties, table_style, accent
             for index, (content,(fields,size,ha)) in enumerate(zip(paragraphs,styles)))
     else:
         body='#parbreak()'.join(paragraphs)
-    stroke='none'
-    # Respect direct cell edge lines. Missing edges use a light, thin gridline.
     edges=[]
     edge_names={'left':'lnL','right':'lnR','top':'lnT','bottom':'lnB'}
     for side,tag in edge_names.items():
-        edge=tcPr.xpath('./a:'+tag)
-        if not edge:
-            for zone in zones:
-                edge=xpath_ns(zone,f'./a:tcBdr/a:{side}/a:ln')
-                if edge:
-                    break
-        if edge:
-            nofill=edge[0].xpath('./*[local-name()="noFill"] | ./*[local-name()="solidFill"]/*[local-name()="noFill"]')
-            if nofill:edges.append(side+': none');continue
-            col=edge[0].xpath('./*[local-name()="solidFill"]/*')
-            color=typst_color_expr(col[0],drawingml_tint=True) if col else 'rgb("#FFFFFF")'
-            weight=float(edge[0].get('w','6350'))/EMU
-            edges.append(side+f': {weight:.3f}pt + {color}')
-        else:edges.append(side+': 0.5pt + rgb("#FFFFFF")')
+        value=table_cell_border(tcPr,tag,side,zones,row_idx,col_idx,
+                                len(sh.table.rows),len(sh.table.columns),rowspan,colspan)
+        if value is None and accent:
+            # Medium Style 2 uses a one-point light-theme grid.
+            value='1pt + '+typst_color_expr(scheme_color('lt1'))
+        edges.append(f'{side}: '+(value if value is not None else '0.5pt + rgb("#FFFFFF")'))
     stroke='('+', '.join(edges)+')'
     return f'table.cell(fill:{fill},stroke:{stroke},inset:{inset},align:{align})[{body}]'
 
@@ -1114,7 +1196,7 @@ def typst_table(sh, origins):
     cells=[]
     merged=any(rowspan>1 or colspan>1 for _,_,rowspan,colspan in origins)
     for ri,ci,rowspan,colspan in origins:
-        rendered=table_cell_typst(sh,ri,ci,sh.table.cell(ri,ci),tblpr,table_style,accent)
+        rendered=table_cell_typst(sh,ri,ci,sh.table.cell(ri,ci),tblpr,table_style,accent,rowspan,colspan)
         if merged:
             rendered=rendered.replace('table.cell(',
                 f'table.cell(x:{ci},y:{ri},colspan:{colspan},rowspan:{rowspan},',1)

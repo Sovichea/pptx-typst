@@ -52,9 +52,9 @@ PPTX import now resolves the built-in Medium Style 2 accent family and solid
 colors in embedded table styles in the active slide theme. It applies both
 horizontal and vertical bands, conditional row/column/corner precedence,
 and explicit cell fill or transparency. The resulting Typst records retain
-explicit paints rather than depending on a PowerPoint-only palette. Unknown
-built-in styles, gradient/image fills, and table-style fill references are
-not equivalent to native solid cells and are not claimed as supported.
+explicit paints rather than depending on a PowerPoint-only palette. Solid fill and line references resolve through the active theme matrix,
+including placeholder colors, alpha and inner/outer edges. Unknown built-in
+styles and complex gradient/image paints remain outside this scope.
 
 PowerPoint export keeps literal solid/alpha fills and borders, including a
 literal table-level or repeated column fill, and does not silently enable
@@ -126,3 +126,22 @@ On a synthetic three-merge fixture the exported slide kept all three native
 merge extents, all seven text locations and all seven colored cell rectangles
 in the same LibreOffice rendering environment. The six existing no-table
 example decks also retained all 56 page rasters on forced reconstruction.
+
+
+## Portable fonts and reproducible visual checks
+
+The Typst preview prefers the source font when it is available, then tries a
+metric-compatible fallback for Calibri, Arial, or Times New Roman. The editable
+PPTX still names the original family. In a nine-cell fallback control, the
+worst horizontal error versus Impress dropped from 28.240 to 0.497 pt, and
+vertical error remained below 0.068 pt. Compatibility of the available
+substitute fonts matters: an arbitrary generic fallback is not interchangeable.
+
+The [bilingual dashboard benchmark](../benchmarks/table_fidelity/README.md)
+rebuilds both directions with 42 known baselines and 24 fill samples. For its
+two synthetic slides, worst vertical drift went from 8.570 to 0.050 pt in
+Typst, and 2.495 to 0.000 pt in the native Impress round trip. Maximum paint
+error fell from 95 to 1 level in Typst and 94 to 1 in Impress. The built-in
+grid rendered at 0.850 pt in both the source and round-tripped Impress PDFs
+(0.450 pt before). These tests do not reproduce desktop PowerPoint or validate
+PDF text extraction for Khmer.

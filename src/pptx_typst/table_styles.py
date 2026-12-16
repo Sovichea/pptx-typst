@@ -55,6 +55,31 @@ def table_style_parts(properties, row, col, rows, cols):
     return parts
 
 
+def table_border_role(part, side, row, col, rows, cols, rowspan=1, colspan=1):
+    """Select an outer or interior edge within the current conditional region."""
+    top, bottom = 0, rows - 1
+    left, right = 0, cols - 1
+    if part in ("firstRow", "nwCell", "neCell"):
+        bottom = top
+    elif part in ("lastRow", "swCell", "seCell"):
+        top = bottom
+    elif part in ("band1H", "band2H"):
+        top = bottom = row
+    if part in ("firstCol", "nwCell", "swCell"):
+        right = left
+    elif part in ("lastCol", "neCell", "seCell"):
+        left = right
+    elif part in ("band1V", "band2V"):
+        left = right = col
+    is_outer = {
+        "left": col <= left, "right": col + colspan - 1 >= right,
+        "top": row <= top, "bottom": row + rowspan - 1 >= bottom,
+    }[side]
+    if is_outer:
+        return side
+    return "insideV" if side in ("left", "right") else "insideH"
+
+
 def scheme_color(role, tint=None):
     node = etree.Element(A + "schemeClr", val=role)
     if tint is not None:
@@ -62,23 +87,30 @@ def scheme_color(role, tint=None):
     return node
 
 
-def cell_paint(direct, style, accent, parts):
+def cell_paint(direct, style, accent, parts, resolve_fill_ref=None):
     """Return the effective supported cell fill and inherited text color."""
     fill = None
     text_color = None
     if accent:
         emphasized = any(p in parts for p in ("firstRow", "lastRow", "firstCol", "lastCol"))
-        band = next((p for p in reversed(parts) if p.startswith("band")), "")
-        fill = scheme_color(accent, None if emphasized else 40000 if band.startswith("band1") else 20000)
+        # Medium 2 defines a tint only for band1H and band1V. An applied
+        # band2 section has no fill to override a band1 from the other axis.
+        banded = any(part in ("band1H", "band1V") for part in parts)
+        fill = scheme_color(accent, None if emphasized else 40000 if banded else 20000)
         text_color = scheme_color("lt1" if emphasized else "dk1")
     if style is not None:
         for name in parts:
             part = style.find(A + name)
             if part is None:
                 continue
-            part_fill = part.find(A + "tcStyle/" + A + "fill")
-            if part_fill is not None:
-                fill = fill_color(part_fill)
+            formatting=part.find(A + "tcStyle")
+            if formatting is not None:
+                part_fill=formatting.find(A + "fill")
+                part_ref=formatting.find(A + "fillRef")
+                if part_fill is not None:
+                    fill=fill_color(part_fill)
+                elif part_ref is not None and resolve_fill_ref is not None:
+                    fill=resolve_fill_ref(part_ref)
             color = part.find(A + "tcTxStyle")
             if color is not None:
                 inherited = next((c for c in color if etree.QName(c).localname in
@@ -104,3 +136,20 @@ def srgb_tint(channel, retained):
     result = 1 - (1 - linear) * min(1, max(0, retained))
     s = 12.92 * result if result <= 0.0031308 else 1.055 * result ** (1 / 2.4) - 0.055
     return round(s * 255)
+
+
+# These metrically compatible families are available in common Linux Office
+# setups. Always prefer the requested face if the system has it.
+_TABLE_FONT_ALIASES = {
+    "calibri": "Carlito",
+    "arial": "Liberation Sans",
+    "times new roman": "Liberation Serif",
+}
+
+
+def table_font_families(requested):
+    """Keep Office's original family first, then local preview-only fallbacks."""
+    return tuple(dict.fromkeys(
+        font for font in (requested, _TABLE_FONT_ALIASES.get(requested.casefold()), "Libertinus Serif")
+        if font
+    ))

@@ -138,3 +138,114 @@ def test_both_band_axes_and_degenerate_corner_precedence():
     props = etree.Element(A+"tblPr",firstRow="on",lastRow="on",firstCol="1",lastCol="true",bandRow="true",bandCol="1")
     assert table_style_parts(props, 2, 2, 4, 4) == ["wholeTbl","band2H","band2V"]
     assert table_style_parts(props, 0, 0, 1, 1)[-1] == "nwCell"
+
+
+def test_table_fill_reference_resolves_phclr_in_theme(tmp_path):
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    table = slide.shapes.add_table(2, 2, Pt(12), Pt(15), Pt(260), Pt(75)).table
+    style_id = "{45F7B06F-9E58-4F87-98DF-388736D50F8B}"
+    table._tbl.tblPr.find(A + "tableStyleId").text = style_id
+    for row in table.rows:
+        for cell in row.cells:
+            cell.text = "Inspection result"
+    table.cell(1, 1).fill.background()
+    raw = tmp_path / "raw.pptx"
+    deck.save(raw)
+    source = tmp_path / "theme-ref.pptx"
+    with ZipFile(raw) as zin, ZipFile(source, "w") as zout:
+        for member in zin.infolist():
+            data=zin.read(member.filename)
+            if member.filename=="ppt/tableStyles.xml":
+                styles=etree.fromstring(data)
+                custom=etree.SubElement(styles,A+"tblStyle",styleId=style_id,styleName="Theme references")
+                whole=etree.SubElement(custom,A+"wholeTbl")
+                material=etree.SubElement(whole,A+"tcStyle")
+                fillref=etree.SubElement(material,A+"fillRef",idx="1")
+                pigment=etree.SubElement(fillref,A+"srgbClr",val="2255A0")
+                etree.SubElement(pigment,A+"alpha",val="80000")
+                header=etree.SubElement(custom,A+"firstRow")
+                style=etree.SubElement(header,A+"tcStyle")
+                etree.SubElement(style,A+"fillRef",idx="0")
+                data=etree.tostring(styles)
+            if member.filename=="ppt/theme/theme1.xml":
+                root=etree.fromstring(data)
+                first=root.find(f"./{A}themeElements/{A}fmtScheme/{A}fillStyleLst")[0]
+                assert first.tag==A+"solidFill"
+                pigment=first.find(A+"schemeClr")
+                assert pigment.get("val")=="phClr"
+                etree.SubElement(pigment,A+"alphaMod",val="50000")
+                data=etree.tostring(root)
+            zout.writestr(member,data)
+    rebuilt = convert_and_rebuild(source, tmp_path)
+    assert [[color(rebuilt.cell(r,c)) for c in range(2)] for r in range(2)] == [[None,None],["2255A0",None]]
+    alpha=rebuilt.cell(1,0)._tc.xpath('./a:tcPr/a:solidFill/a:srgbClr/a:alpha')
+    assert alpha[0].get("val")=="40000"
+
+
+def test_interior_line_reference_resolves_width_without_replacing_outer_edges(tmp_path):
+    deck=Presentation()
+    slide=deck.slides.add_slide(deck.slide_layouts[6])
+    table=slide.shapes.add_table(2,2,Pt(20),Pt(20),Pt(260),Pt(90)).table
+    table.first_row=False
+    table.horz_banding=False
+    style_id="{5BA1BC10-CB8A-4213-9A94-960F449E3369}"
+    table._tbl.tblPr.find(A+"tableStyleId").text=style_id
+    for row in table.rows:
+        for cell in row.cells:
+            cell.text="Site update"
+    raw=tmp_path / "raw-grid.pptx"
+    deck.save(raw)
+    source=tmp_path / "referenced-grid.pptx"
+    with ZipFile(raw) as zin, ZipFile(source,"w") as zout:
+        for member in zin.infolist():
+            data=zin.read(member.filename)
+            if member.filename=="ppt/tableStyles.xml":
+                styles=etree.fromstring(data)
+                style=etree.SubElement(styles,A+"tblStyle",styleId=style_id,styleName="Inside/Outside")
+                whole=etree.SubElement(style,A+"wholeTbl")
+                tc_style=etree.SubElement(whole,A+"tcStyle")
+                edge=etree.SubElement(tc_style,A+"tcBdr")
+                outer=etree.SubElement(etree.SubElement(edge,A+"left"),A+"ln",w="12700")
+                etree.SubElement(etree.SubElement(outer,A+"solidFill"),A+"srgbClr",val="D02000")
+                inner=etree.SubElement(etree.SubElement(edge,A+"insideV"),A+"lnRef",idx="1")
+                pigment=etree.SubElement(inner,A+"srgbClr",val="005599")
+                etree.SubElement(pigment,A+"alpha",val="80000")
+                data=etree.tostring(styles)
+            if member.filename=="ppt/theme/theme1.xml":
+                theme=etree.fromstring(data)
+                first=theme.find(f"./{A}themeElements/{A}fmtScheme/{A}lnStyleLst")[0]
+                first.set("w","38100")
+                pigment=first.find(f"./{A}solidFill/{A}schemeClr")
+                for transform in list(pigment):
+                    pigment.remove(transform)
+                data=etree.tostring(theme)
+            zout.writestr(member,data)
+    t=convert_and_rebuild(source,tmp_path)
+    left=t.cell(0,0)._tc.xpath('./a:tcPr/a:lnL')[0]
+    assert left.get("w")=="12700"
+    assert left.find(f"./{A}solidFill/{A}srgbClr").get("val")=="D02000"
+    for cell, edge in ((t.cell(0,0),"lnR"),(t.cell(0,1),"lnL")):
+        line=cell._tc.xpath(f'./a:tcPr/a:{edge}')[0]
+        color=line.find(f"./{A}solidFill/{A}srgbClr")
+        assert line.get("w")=="38100"
+        assert color.get("val")=="005599"
+        assert color.find(A+"alpha").get("val")=="80000"
+
+
+def test_medium2_intersecting_row_and_column_bands(tmp_path):
+    deck=Presentation()
+    slide=deck.slides.add_slide(deck.slide_layouts[6])
+    table=slide.shapes.add_table(3,3,Pt(20),Pt(20),Pt(270),Pt(100)).table
+    table.first_row=False
+    table.horz_banding=table.vert_banding=True
+    for row in table.rows:
+        for cell in row.cells:
+            cell.text="Row and column bands"
+    source=tmp_path / "both-bands.pptx"
+    deck.save(source)
+    rebuilt=convert_and_rebuild(source,tmp_path)
+    tinted=color(rebuilt.cell(0,0))
+    assert color(rebuilt.cell(0,1))==tinted
+    assert color(rebuilt.cell(1,0))==tinted
+    assert color(rebuilt.cell(1,1))!=tinted
