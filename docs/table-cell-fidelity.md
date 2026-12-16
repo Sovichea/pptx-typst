@@ -145,3 +145,15 @@ error fell from 95 to 1 level in Typst and 94 to 1 in Impress. The built-in
 grid rendered at 0.850 pt in both the source and round-tripped Impress PDFs
 (0.450 pt before). These tests do not reproduce desktop PowerPoint or validate
 PDF text extraction for Khmer.
+
+## Related check: single-paragraph text boxes
+
+A separate preview adjustment uses Office-like top and bottom text edges for
+simple single-paragraph frames with no bullets or hard breaks. It does not
+change the layout model for lists and multiple paragraphs, or alter editable
+PowerPoint runs. On six repository decks plus the bilingual dashboard, 729
+unique text labels present in all three renders had mean absolute vertical
+error **6.838 → 0.252 pt** versus the LibreOffice source render; none worsened
+by more than one point. The dashboard's two 32 pt headings improved from
+about 9.1 pt to under 0.1 pt. Matched labels are not a claim that all text is
+matched, and wrapping or complex text frames can still differ substantially.
