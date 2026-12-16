@@ -68,9 +68,10 @@ The starter project includes a supported `main.typ`, helper module, original SVG
 
 The helper module provides `PptxMaster`, `PptxLayout`, and `PptxSlide` for reusable hierarchy, plus static `PptxPlace`, `PptxGroup`, `PptxClip`, `PptxBox`, `PptxText`, `PptxImage`, `PptxRect`, `PptxEllipse`, `PptxLine`, and `PptxTable` constructs. Title, centered-title, and body placeholders are supported in the defined subset. See the [placeholder support report](https://github.com/Sovichea/pptx-typst/blob/main/docs/placeholder-support.md) and [master/layout report](https://github.com/Sovichea/pptx-typst/blob/main/docs/master-layout-support.md).
 
-To version the source locally, run `git -C my-deck init` unless the project
-already belongs to an existing repository. The starter command does not set
-up Git or add a remote.
+`init` creates an independent local Git repository in the project by default.
+It leaves an existing repository in that directory untouched and creates no
+commits or remotes. Pass `--no-git` to put the starter under a parent repository
+without nesting a new one, or to create it on a machine without Git.
 
 ### Ask an AI agent to adapt an existing Typst deck
 

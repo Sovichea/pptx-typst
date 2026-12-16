@@ -413,7 +413,7 @@ def test_init_uses_current_master_layout_macro(tmp_path: Path, monkeypatch: pyte
     from pptx_typst.typst_to_pptx import convert
 
     project = tmp_path / "starter"
-    monkeypatch.setattr(sys, "argv", ["pptx-typst", "init", str(project)])
+    monkeypatch.setattr(sys, "argv", ["pptx-typst", "init", str(project), "--no-git"])
     cli_main()
 
     packaged_macro = (ROOT / "src/pptx_typst/templates/pptx-typst.typ").read_text(encoding="utf-8")

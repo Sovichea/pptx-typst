@@ -23,9 +23,9 @@ restyling a deck.
   Do not rasterize whole slides to conceal unsupported objects.
 - **New deck:** Initialize with `pptx-typst init PROJECT`. Put common elements in
   `PptxMaster` and `PptxLayout`; put slide content in `PptxSlide` and place native
-  text, shapes, or tables using the generated helper. If version control is
-  wanted and the directory is not already tracked, start a local Git repository.
-  Do not add a remote or push without authorization.
+  text, shapes, or tables using the generated helper. The starter initializes
+  local Git by default; use `--no-git` when the parent repository should track
+  the deck. Do not add a remote or push without authorization.
 
 ## Author for the supported subset
 
