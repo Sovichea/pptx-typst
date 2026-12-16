@@ -597,6 +597,86 @@ def table_paragraph_runs(body):
     yield paragraph
 
 
+def table_column_value(value, column):
+    """Expand a literal Typst column array; scalar values remain uniform."""
+    if value.startswith('(') and value.endswith(')'):
+        values=kwargs(value[1:-1])
+        items=values.get('_pos',[])
+        if items and len(values)==1:
+            return items[column%len(items)]
+    return value
+
+
+def table_edge_value(value, side, inherited):
+    """Resolve a scalar stroke or a partial sides dictionary."""
+    if value is None or value=='auto':
+        return inherited
+    if value.startswith('(') and value.endswith(')'):
+        sides=kwargs(value[1:-1])
+        axis='x' if side in ('left','right') else 'y'
+        return sides.get(side,sides.get(axis,sides.get('rest',inherited)))
+    return value
+
+
+_TABLE_RGB = re.compile(r'rgb\(\s*"#(?:[A-Fa-f0-9]{6}|[A-Fa-f0-9]{8})"\s*\)')
+_TABLE_WIDTH = re.compile(r'([-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*(pt|mm|cm|in)')
+
+
+# Typst's preset sRGB values differ from CSS (for example, 'blue').
+_TABLE_PRESET_COLORS={
+    'black':'000000','gray':'AAAAAA','silver':'DDDDDD','white':'FFFFFF',
+    'navy':'001F3F','blue':'0074D9','aqua':'7FDBFF','teal':'39CCCC','eastern':'239DAD',
+    'purple':'B10DC9','fuchsia':'F012BE','maroon':'85144B','red':'FF4136','orange':'FF851B',
+    'yellow':'FFDC00','olive':'3D9970','green':'2ECC40','lime':'01FF70',
+}
+
+
+def table_color(value):
+    if value in COLOR_ALIASES or _TABLE_RGB.fullmatch(value):
+        return simple_color_alpha(value)
+    name=value.removeprefix('color.')
+    if name in _TABLE_PRESET_COLORS:
+        return tuple(bytes.fromhex(_TABLE_PRESET_COLORS[name])),1.0
+    return None
+
+
+def add_table_edge(tc_pr, tag, value):
+    """Write a literal cell border before the fill per CT_TableCellProperties."""
+    edge=OxmlElement('a:'+tag)
+    width=1.0
+    pigment='black'
+    if value!='none':
+        tokens=[token.strip() for token in value.split('+')]
+        widths=[_TABLE_WIDTH.fullmatch(token) for token in tokens]
+        paints=[token for token in tokens if table_color(token) is not None]
+        widths=[match for match in widths if match]
+        if len(widths)>1 or len(paints)>1 or len(widths)+len(paints)!=len(tokens):
+            return False
+        if widths:
+            units={'pt':1.0,'mm':72/25.4,'cm':72/2.54,'in':72.0}
+            width=float(widths[0][1])*units[widths[0][2]]
+        if paints:
+            pigment=paints[0]
+    if value=='none' or width<=0:
+        edge.append(OxmlElement('a:noFill'))
+    else:
+        color,opacity=table_color(pigment)
+        edge.set('w',str(round(width*12700)))
+        fill=OxmlElement('a:solidFill')
+        color_node=OxmlElement('a:srgbClr')
+        color_node.set('val',''.join(f'{c:02X}' for c in color))
+        if opacity<.99999:
+            alpha=OxmlElement('a:alpha')
+            alpha.set('val',str(round(opacity*100000)))
+            color_node.append(alpha)
+        fill.append(color_node)
+        edge.append(fill)
+    # Existing lines are appended in OOXML order: left, right, top, bottom.
+    index=sum(el.tag in (qn('a:lnL'),qn('a:lnR'),qn('a:lnT'),qn('a:lnB')) for el in tc_pr)
+    tc_pr.insert(index,edge)
+    return True
+
+
 def add_table(slide,child,x,y,rot,audit,slide_num):
     parsed=table_cells(child)
     if not parsed:return False
@@ -605,20 +685,30 @@ def add_table(slide,child,x,y,rot,audit,slide_num):
     total_w=sum(cols);total_h=sum(rows)
     shape=slide.shapes.add_table(len(rows),len(cols),Pt(x),Pt(y),Pt(total_w),Pt(total_h))
     table=shape.table
+    # python-pptx adds header/banding effects by default. The Typst IR, not
+    # that theme, controls paint and cell text for reconstructed tables.
+    table.first_row=table.last_row=table.first_col=table.last_col=False
+    table.horz_banding=table.vert_banding=False
     for i,w in enumerate(cols):table.columns[i].width=Pt(w)
     for i,h in enumerate(rows):table.rows[i].height=Pt(h)
     for idx,(style,body) in enumerate(cells):
-        cell=table.cell(idx//len(cols),idx%len(cols))
-        fill=style.get('fill','none')
+        col=idx%len(cols)
+        cell=table.cell(idx//len(cols),col)
+        fill=style.get('fill','auto')
+        if fill=='auto':
+            fill=table_column_value(args.get('fill','none'),col)
         if fill=='none':cell.fill.background()
-        else:
-            color,opacity=simple_color_alpha(fill)
+        elif (parsed_fill:=table_color(fill)) is not None:
+            color,opacity=parsed_fill
             cell.fill.solid();cell.fill.fore_color.rgb=RGBColor(*color)
             if opacity<.99999:
                 solid_fill=cell._tc.get_or_add_tcPr().xpath('./a:solidFill')
                 srgb=solid_fill[0].xpath('./a:srgbClr') if solid_fill else []
                 if srgb:
                     alpha=OxmlElement('a:alpha');alpha.set('val',str(round(opacity*100000)));srgb[0].append(alpha)
+        else:
+            cell.fill.background()
+            show_unsupported(audit,'table_fill_expression',fill,slide_num)
         insets=table_insets(style.get('inset'), table_insets(args.get('inset'), (5.0,)*4))
         for side, value in zip(('left','right','top','bottom'), insets):
             setattr(cell,f'margin_{side}',Pt(value))
@@ -639,18 +729,18 @@ def add_table(slide,child,x,y,rot,audit,slide_num):
                 r=p.add_run();r.text=item['text']
                 if 'size' not in item:
                     r.font.size=Pt(11)  # Typst's default text size for plain cell content.
+                    r.font.color.rgb=RGBColor(0,0,0)
                     continue
                 set_run_typeface(r,item['latin_font'],item['cs_font'],item['bold'],item['italic'])
                 r.font.size=Pt(item['size']);r.font.color.rgb=RGBColor(*item['color'])
         audit['text_content'].append(tf.text)
-        stroke=style.get('stroke','')
+        stroke=table_column_value(args.get('stroke','1pt + black'),col)
         for side,tag in (('left','lnL'),('right','lnR'),('top','lnT'),('bottom','lnB')):
-            found=re.search(side+r'\s*:\s*(none|'+NUM+r'pt\s*\+\s*rgb\("#[\da-fA-F]{6}"\))',stroke)
-            if not found or found.group(1)=='none':continue
-            width=length(found.group(1),.5);col=re.search(r'#[\da-fA-F]{6}',found.group(1))
-            edge=OxmlElement('a:'+tag);edge.set('w',str(round(width*12700)))
-            sf=OxmlElement('a:solidFill');sc=OxmlElement('a:srgbClr');sc.set('val',col.group(0)[1:].upper());sf.append(sc);edge.append(sf)
-            cell._tc.get_or_add_tcPr().append(edge)
+            base=table_edge_value(stroke,side,'1pt + black')
+            value=table_edge_value(style.get('stroke'),side,base)
+            if not add_table_edge(cell._tc.get_or_add_tcPr(),tag,value):
+                show_unsupported(audit,'table_stroke_expression',value,slide_num)
+                add_table_edge(cell._tc.get_or_add_tcPr(),tag,'none')
     if abs(rot)>0.001:shape._element.xfrm.set('rot',str(round(rot*60000)))
     audit['tables']+=1
     audit['items'].append({'slide':slide_num,'type':'table','x':round(x,2),'y':round(y,2),'w':round(total_w,2),'h':round(total_h,2),'rows':len(rows),'columns':len(cols),'rotation':round(rot,2)})

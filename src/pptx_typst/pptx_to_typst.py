@@ -18,6 +18,7 @@ from collections import Counter,defaultdict
 import argparse
 from .pptx_geometry import shape_paths, preset_path
 from .pptx_mask import mask_image
+from .table_styles import cell_paint, srgb_tint, table_style_definition, table_style_parts
 from .media_compat import convert_metafile
 from .paragraph_layout import resolve_paragraph_style, typst_target_pitch, typst_spacing
 
@@ -310,7 +311,7 @@ def body_tab_size(sh,pa):
         return int(ppr[0].get('defTabSz'))/EMU
     return 36.0
 
-def resolve_color_node(node, default=None, color_map=None):
+def resolve_color_node(node, default=None, color_map=None, *, drawingml_tint=False):
     if node is None:return default
     k=etree.QName(node).localname
     if k=='srgbClr':color='#'+(node.get('val') or '000000')
@@ -329,7 +330,7 @@ def resolve_color_node(node, default=None, color_map=None):
             t=etree.QName(change).localname;v=int(change.get('val','100000'))/100000
             if t=='lumMod':rgb=[int(max(0,min(255,c*v))) for c in rgb]
             elif t=='lumOff':rgb=[int(max(0,min(255,c+255*v))) for c in rgb]
-            elif t=='tint':rgb=[int(max(0,min(255,c*(1-v)+255*v))) for c in rgb]
+            elif t=='tint':rgb=[srgb_tint(c,v) if drawingml_tint else int(max(0,min(255,c*(1-v)+255*v))) for c in rgb]
             elif t=='shade':rgb=[int(max(0,min(255,c*v))) for c in rgb]
         color='#'+''.join(f'{c:02X}' for c in rgb)
     except Exception:pass
@@ -355,9 +356,9 @@ def color_opacity_in(parent, prefix):
     nodes=xpath_ns(parent,prefix+'/a:srgbClr | '+prefix+'/a:schemeClr | '+prefix+'/a:sysClr | '+prefix+'/a:prstClr')
     return color_opacity(nodes[0]) if nodes else 1.0
 
-def typst_color_expr(node, default='#FFFFFF'):
+def typst_color_expr(node, default='#FFFFFF', *, drawingml_tint=False):
     """Represent a DrawingML color and its alpha in Typst's 8-digit hex form."""
-    color=resolve_color_node(node,default)
+    color=resolve_color_node(node,default,drawingml_tint=drawingml_tint)
     if not color:return 'none'
     opacity=color_opacity(node)
     if opacity<.99999:
@@ -919,46 +920,53 @@ def content_for_text(sh, ew, eh, sx, sy):
     return 'PptxTextFrame('+',\n  '.join(fields)+')'
 
 
-def table_style_color(scheme,transform=None):
-    transform=transform or ''
-    node=etree.fromstring(f'<a:schemeClr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" val="{scheme}">{transform}</a:schemeClr>'.encode())
-    return resolve_color_node(node,'#FFFFFF')
+def table_text_defaults(cell, paragraph):
+    """Separate cell defaults from lower-priority presentation defaults."""
+    level=min(max(1,paragraph.level+1),9)
+    kinds=(f'lvl{level}pPr','defPPr')
+    local=xpath_ns(paragraph._p,'./a:pPr/a:defRPr')
+    for kind in kinds:
+        local.extend(xpath_ns(cell._tc,f'./a:txBody/a:lstStyle/a:{kind}/a:defRPr'))
+    presentation=[
+        node for kind in kinds
+        for node in xpath_ns(prs._element,f'./p:defaultTextStyle/a:{kind}/a:defRPr')
+    ]
+    return local,presentation
 
-def table_cell_typst(sh, row_idx, col_idx, cell, table_style, banded):
+
+def table_run_format(run, local, presentation, text_parts):
+    """Prefer explicit and inherited run attributes over table defaults."""
+    direct=xpath_ns(run._r,'./a:rPr')
+    local=direct+local
+    inherited=presentation
+    size=next((value for node in local+inherited if (value:=oxml_size(node)) is not None),18.0)
+    font=next((value for node in local if (value:=oxml_font(node))),None)
+    if not font:
+        ref=next((nodes[0] for part in text_parts if (nodes:=xpath_ns(part,'./a:fontRef'))),None)
+        if ref is not None and ref.get('idx') in ('major','minor'):
+            font='+mj-lt' if ref.get('idx')=='major' else '+mn-lt'
+        else:
+            font=next((value for node in inherited if (value:=oxml_font(node))),'+mn-lt')
+    def flag(name):
+        v=next((node.get(name) for node in local+text_parts+inherited if node.get(name) not in (None,'def')),None)
+        return v in ('1','true','on')
+    return font_mapping(expand_theme_font(font)),size,('bold' if flag('b') else 'regular'),flag('i')
+
+
+def table_cell_typst(sh, row_idx, col_idx, cell, properties, table_style, accent):
     """Build an editable Typst table cell with source text and direct formatting."""
     tcPr=cell._tc.tcPr
     if tcPr is None:tcPr=cell._tc.get_or_add_tcPr()
-    row_count=len(sh.table.rows);col_count=len(sh.table.columns)
-    fill_node=tcPr.xpath('./a:solidFill/*')
-    fill=typst_color_expr(fill_node[0]) if fill_node else 'none'
-    # A table style can be materialized in the package, or be the built-in
-    # default style whose definition is intentionally omitted by PowerPoint.
-    style_cell=None
+    parts=table_style_parts(properties,row_idx,col_idx,len(sh.table.rows),len(sh.table.columns))
+    fill_node,text_style=cell_paint(tcPr,table_style,accent,parts)
+    fill=typst_color_expr(fill_node,drawingml_tint=True) if fill_node is not None and fill_node is not False else 'none'
+    zones=[]
+    text_parts=[]
     if table_style is not None:
-        names=['wholeTbl']
-        if row_idx==0 and sh.table.first_row:names.append('firstRow')
-        elif banded and row_idx%2==1:names.append('band1H')
-        if col_idx==0 and sh.table.first_col:names.append('firstCol')
-        if col_idx==col_count-1 and sh.table.last_col:names.append('lastCol')
-        if row_idx==row_count-1 and sh.table.last_row:names.append('lastRow')
-        for name in names:
-            zone=table_style.xpath('./*[local-name()="'+name+'"]/*[local-name()="tcStyle"]')
-            if zone:style_cell=zone[0]
-            if zone and not fill_node:
-                sf=zone[0].xpath('./*[local-name()="fill"]/*[local-name()="solidFill"]/*')
-                if sf:fill=typst_color_expr(sf[0])
-                elif zone[0].xpath('./*[local-name()="fill"]/*[local-name()="noFill"]'):fill='none'
-    elif not fill_node and table_style is None:
-        # PowerPoint omits definitions of its built-in table styles. Approximate
-        # the default Medium 2 / Accent 1 style used when its id is in effect.
-        tbl=sh._element.xpath('.//a:tbl/a:tblPr')[0]
-        style_id=tbl.xpath('./a:tableStyleId')
-        style_id=[style_id[0].text] if style_id else []
-        default_id=TABLE_STYLES_ROOT.get('def') if TABLE_STYLES_ROOT is not None else None
-        if style_id and default_id and style_id[0]==default_id:
-            if row_idx==0 and sh.table.first_row:fill='rgb("'+table_style_color('accent1')+'")'
-            elif banded and row_idx%2==0:fill='rgb("'+table_style_color('accent1','<a:tint val="40000"/>')+'")'
-            else:fill='rgb("'+table_style_color('accent1','<a:tint val="20000"/>')+'")'
+        for name in reversed(parts):
+            zones.extend(xpath_ns(table_style, f'./a:{name}/a:tcStyle'))
+            text_parts.extend(xpath_ns(table_style, f'./a:{name}/a:tcTxStyle'))
+    style_color=resolve_color_node(text_style,drawingml_tint=True)
     # DrawML cell margins apply to individual edges; averaging them can
     # move text even in a centered cell (whose usable center changes).
     margins=(('left',cell.margin_left),('right',cell.margin_right),
@@ -973,6 +981,7 @@ def table_cell_typst(sh, row_idx, col_idx, cell, table_style, banded):
         ha='center' if pa.alignment==PP_ALIGN.CENTER else 'right' if pa.alignment==PP_ALIGN.RIGHT else 'left'
         align=ha+' + '+valign
         bits=[]
+        local_defaults,presentation_defaults=table_text_defaults(cell,pa)
         runs=iter(pa.runs)
         for item in pa._p:
             tag=etree.QName(item).localname
@@ -985,11 +994,15 @@ def table_cell_typst(sh, row_idx, col_idx, cell, table_style, banded):
                 continue
             run=next(runs)
             if not run.text:continue
-            font=font_mapping(run.font.name)
-            size=run.font.size.pt if run.font.size else 14.0
-            color=color_of(run) or TEXT_FALLBACK
-            bold='bold' if run.font.bold else 'regular'
-            italic=run.font.italic
+            font,size,bold,italic=table_run_format(run,local_defaults,presentation_defaults,text_parts)
+            direct=xpath_ns(run._r,'./a:rPr/a:solidFill/*')
+            local_color=next((nodes[0] for node in local_defaults if
+                              (nodes:=xpath_ns(node,'./a:solidFill/*'))),None)
+            presentation_color=next((nodes[0] for node in presentation_defaults if
+                                     (nodes:=xpath_ns(node,'./a:solidFill/*'))),None)
+            color=(resolve_color_node(direct[0] if direct else local_color,drawingml_tint=True)
+                   or style_color or resolve_color_node(presentation_color,drawingml_tint=True)
+                   or TEXT_FALLBACK)
             for j,line in enumerate(run.text.replace('\v','\n').split('\n')):
                 if line:
                     bits.append(f'#text(font: {typst_font_fallback(font)}, size: {size:.2f}pt, weight: "{bold}", fill: rgb("{color}"), '+('style: "italic", ' if italic else '')+f'{stylize(line)})')
@@ -1002,16 +1015,18 @@ def table_cell_typst(sh, row_idx, col_idx, cell, table_style, banded):
     edge_names={'left':'lnL','right':'lnR','top':'lnT','bottom':'lnB'}
     for side,tag in edge_names.items():
         edge=tcPr.xpath('./a:'+tag)
-        if not edge and style_cell is not None:
-            edge=style_cell.xpath('./*[local-name()="tcBdr"]/*[local-name()="'+side+'"]')
+        if not edge:
+            for zone in zones:
+                edge=xpath_ns(zone,f'./a:tcBdr/a:{side}/a:ln')
+                if edge:
+                    break
         if edge:
             nofill=edge[0].xpath('./*[local-name()="noFill"] | ./*[local-name()="solidFill"]/*[local-name()="noFill"]')
             if nofill:edges.append(side+': none');continue
             col=edge[0].xpath('./*[local-name()="solidFill"]/*')
-            color=resolve_color_node(col[0],'#FFFFFF') if col else '#FFFFFF'
-            line=edge[0].xpath('./*[local-name()="ln"]')
-            weight=(float(line[0].get('w','6350'))/EMU) if line else 0.5
-            edges.append(side+f': {weight:.3f}pt + rgb("{color}")')
+            color=typst_color_expr(col[0],drawingml_tint=True) if col else 'rgb("#FFFFFF")'
+            weight=float(edge[0].get('w','6350'))/EMU
+            edges.append(side+f': {weight:.3f}pt + {color}')
         else:edges.append(side+': 0.5pt + rgb("#FFFFFF")')
     stroke='('+', '.join(edges)+')'
     return f'table.cell(fill:{fill},stroke:{stroke},inset:{inset},align:{align})[{body}]'
@@ -1028,23 +1043,17 @@ def normalize_table_row_heights(frame_height, row_heights):
 def typst_table(sh):
     tbl=sh._element.xpath('.//a:tbl')[0]
     tblpr=tbl.xpath('./a:tblPr')[0]
-    style_id=tblpr.xpath('./a:tableStyleId')
-    style_id=[style_id[0].text] if style_id else []
-    table_style=None
-    if style_id and TABLE_STYLES_ROOT is not None:
-        found=TABLE_STYLES_ROOT.xpath('./*[local-name()="tblStyle"][@styleId="'+style_id[0]+'"]')
-        if found:table_style=found[0]
+    table_style,accent=table_style_definition(tblpr,TABLE_STYLES_ROOT)
     widths=[c.width/EMU for c in sh.table.columns]
     heights=[r.height/EMU for r in sh.table.rows]
     frame_height=float(sh.height)/EMU
     heights=normalize_table_row_heights(frame_height,heights)
     column_expr='('+', '.join(f'{w:.3f}pt' for w in widths)+')'
     row_expr='('+', '.join(f'{h:.3f}pt' for h in heights)+')'
-    banded=tblpr.get('bandRow') in ('1','true') or sh.table.horz_banding
     cells=[]
     for ri in range(len(sh.table.rows)):
         for ci in range(len(sh.table.columns)):
-            cells.append(table_cell_typst(sh,ri,ci,sh.table.cell(ri,ci),table_style,banded))
+            cells.append(table_cell_typst(sh,ri,ci,sh.table.cell(ri,ci),tblpr,table_style,accent))
     return (f'table(columns:{column_expr},rows:{row_expr},gutter:0pt,stroke:none,'+
             ',\n  '.join(cells)+')')
 

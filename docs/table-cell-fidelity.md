@@ -45,3 +45,30 @@ explicit paragraph before/after spacing. Stop when a small controlled corpus
 meets a 0.5 pt baseline/gap tolerance, or identify which measured difference
 requires an Office-rendered reference. Do not tune to soft wrapping or erase
 editable structure to force visual agreement.
+
+## Theme paint and editable fills
+
+PPTX import now resolves the built-in Medium Style 2 accent family and solid
+colors in embedded table styles in the active slide theme. It applies both
+horizontal and vertical bands, conditional row/column/corner precedence,
+and explicit cell fill or transparency. The resulting Typst records retain
+explicit paints rather than depending on a PowerPoint-only palette. Unknown
+built-in styles, gradient/image fills, and table-style fill references are
+not equivalent to native solid cells and are not claimed as supported.
+
+PowerPoint export keeps literal solid/alpha fills and borders, including a
+literal table-level or repeated column fill, and does not silently enable
+first-row or banding effects. Gradient/function paint is reported rather than
+coerced to black. This preserves appearance, not the original live theme
+link: reapplying a different theme to the generated PPTX is a separate edit.
+
+In a synthetic 60-cell color fixture (four editable tables with row bands,
+column bands, first/last row/column emphasis and a transparent override), the
+mean per-cell maximum RGB channel error against LibreOffice Impress went
+from 72.15 to 0.98 levels on the 0–255 scale. The editable PowerPoint round
+trip scored 0.67; all 60 cells were within one level for both routes. These are
+cell-interior samples, not a full-slide color-pixel or text-placement claim.
+
+Reference behavior: [Microsoft table-style precedence](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/90de4085-5fbf-47a7-bc37-d59509481d0a),
+[LibreOffice built-in table styles](https://docs.libreoffice.org/oox/html/predefined-table-styles_8cxx_source.html)
+and [Typst table paint defaults](https://typst.app/docs/reference/model/table/).
