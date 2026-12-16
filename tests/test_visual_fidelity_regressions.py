@@ -82,7 +82,7 @@ def test_table_cell_geometry_retains_four_insets_and_independent_anchors(tmp_pat
             assert f"{inset},align:{horizontal} + {vertical}" in generated
     assert 'size: 20.50pt' in generated
     assert '"KPI 1")#linebreak()#text' in generated
-    assert '"Weekly target")#parbreak()#text' in generated
+    assert '"Weekly target")]#PptxCellParagraph(' in generated
     run_typst(
         ["typst-py", "compile", "main.typ", "output.pdf"], cwd=project,
         check=True, capture_output=True, text=True, timeout=120,

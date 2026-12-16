@@ -2,6 +2,7 @@
 from lxml import etree
 
 A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+KHMER_COVERAGE = r"[\p{Khmer}]"
 
 # The common built-in Medium Style 2 family can be referenced even when the
 # package omits the style definition. Unknown built-ins are not substituted.

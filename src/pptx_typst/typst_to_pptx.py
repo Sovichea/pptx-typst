@@ -15,6 +15,7 @@ from pptx.enum.shapes import MSO_SHAPE, MSO_CONNECTOR
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.oxml.ns import qn
+from .table_styles import KHMER_COVERAGE
 
 PX_PER_PT = 1.0
 NUM = r'[-+]?\d+(?:\.\d+)?'
@@ -197,6 +198,22 @@ def viewport(child):
     return w,h,dx,dy
 
 
+def table_script_fonts(expression):
+    """Recover the explicit Khmer coverage form emitted by the table importer."""
+    if not expression.startswith('(') or not expression.endswith(')'):
+        return None
+    items=argsplit(expression[1:-1])
+    if len(items)<2 or not items[0].startswith('(') or not items[0].endswith(')'):
+        return None
+    descriptor=kwargs(items[0][1:-1])
+    covers=descriptor.get('covers','')
+    if not covers.startswith('regex(') or not covers.endswith(')') or txt_decode(covers[6:-1])!=KHMER_COVERAGE:
+        return None
+    if 'name' not in descriptor or not items[1].startswith('"'):
+        return None
+    return txt_decode(items[1]),txt_decode(descriptor['name'])
+
+
 def text_runs(child, *, table_run=False):
     out=[]
     # Starter-module calls such as ``child: PptxText(...)`` are ordinary
@@ -226,8 +243,17 @@ def text_runs(child, *, table_run=False):
         latin_font=font_names[-1]
         # Imported table runs append this family as a Typst rendering fallback,
         # not a request to replace the primary PowerPoint Latin typeface.
-        if table_run and len(font_names)==2 and latin_font=='Libertinus Serif':
-            latin_font=cs_font
+        lang=None
+        if table_run:
+            script_fonts=table_script_fonts(a.get('font',''))
+            if script_fonts:
+                latin_font,cs_font=script_fonts
+            elif len(font_names)==2 and latin_font=='Libertinus Serif':
+                latin_font=cs_font
+            language=txt_decode(a.get('lang',''))
+            region=txt_decode(a.get('region',''))
+            if language:
+                lang=language+('-'+region if region else '')
         weight=txt_decode(a.get('weight','"regular"')).lower()
         black=weight=='black'
         if black and not latin_font.endswith(' Black'):
@@ -235,7 +261,7 @@ def text_runs(child, *, table_run=False):
         out.append(dict(text=content,font=latin_font,cs_font=cs_font,latin_font=latin_font,
                         size=length(a.get('size'),20),color=simple_color(a.get('fill')),
                         bold='bold' in weight and not black,black=black,
-                        italic='italic' in a.get('style','').lower()))
+                        italic='italic' in a.get('style','').lower(),lang=lang))
     return out
 
 
@@ -677,6 +703,27 @@ def add_table_edge(tc_pr, tag, value):
     return True
 
 
+
+def table_cell_paragraphs(body):
+    """Read explicit paragraph wrappers, or the original unwrapped cell syntax."""
+    remaining=body.strip()
+    entries=[]
+    while remaining:
+        match=re.match(r'#PptxCellParagraph\(',remaining)
+        if not match:
+            break
+        props,end=balanced(remaining,match.end()-1)
+        rest=remaining[end:].lstrip()
+        if not rest.startswith('['):
+            break
+        content,end=balanced(rest,0,'[',']')
+        entries.append((kwargs(props),list(table_paragraph_runs(content))))
+        remaining=rest[end:].strip()
+    if entries and not remaining and all(len(parts)==1 for _,parts in entries):
+        return [(record,parts[0]) for record,parts in entries]
+    return [({},items) for items in table_paragraph_runs(body)]
+
+
 def add_table(slide,child,x,y,rot,audit,slide_num):
     parsed=table_cells(child)
     if not parsed:return False
@@ -719,9 +766,11 @@ def add_table(slide,child,x,y,rot,audit,slide_num):
         horizontal=PP_ALIGN.RIGHT if 'right' in components else PP_ALIGN.CENTER if 'center' in components else PP_ALIGN.LEFT
         cell.vertical_anchor=MSO_ANCHOR.MIDDLE if 'horizon' in components else MSO_ANCHOR.BOTTOM if 'bottom' in components else MSO_ANCHOR.TOP
         tf=cell.text_frame;tf.clear();tf.word_wrap=True
-        for index, items in enumerate(table_paragraph_runs(body)):
+        for index, (paragraph_style, items) in enumerate(table_cell_paragraphs(body)):
             p=tf.paragraphs[0] if index==0 else tf.add_paragraph()
             p.alignment=horizontal
+            if paragraph_style:
+                apply_paragraph_properties(p,paragraph_style,allow_inherited=True)
             for item in items:
                 if item is None:
                     p.add_line_break()
@@ -732,6 +781,8 @@ def add_table(slide,child,x,y,rot,audit,slide_num):
                     r.font.color.rgb=RGBColor(0,0,0)
                     continue
                 set_run_typeface(r,item['latin_font'],item['cs_font'],item['bold'],item['italic'])
+                if item.get('lang'):
+                    r._r.get_or_add_rPr().set('lang',item['lang'])
                 r.font.size=Pt(item['size']);r.font.color.rgb=RGBColor(*item['color'])
         audit['text_content'].append(tf.text)
         stroke=table_column_value(args.get('stroke','1pt + black'),col)

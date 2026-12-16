@@ -18,7 +18,7 @@ from collections import Counter,defaultdict
 import argparse
 from .pptx_geometry import shape_paths, preset_path
 from .pptx_mask import mask_image
-from .table_styles import cell_paint, srgb_tint, table_style_definition, table_style_parts
+from .table_styles import KHMER_COVERAGE, cell_paint, srgb_tint, table_style_definition, table_style_parts
 from .media_compat import convert_metafile
 from .paragraph_layout import resolve_paragraph_style, typst_target_pitch, typst_spacing
 
@@ -920,16 +920,16 @@ def content_for_text(sh, ew, eh, sx, sy):
     return 'PptxTextFrame('+',\n  '.join(fields)+')'
 
 
-def table_text_defaults(cell, paragraph):
-    """Separate cell defaults from lower-priority presentation defaults."""
+def table_paragraph_defaults(cell, paragraph):
+    """Paragraph style sources specific to a table, low-level defaults last."""
     level=min(max(1,paragraph.level+1),9)
     kinds=(f'lvl{level}pPr','defPPr')
-    local=xpath_ns(paragraph._p,'./a:pPr/a:defRPr')
+    local=xpath_ns(paragraph._p,'./a:pPr')
     for kind in kinds:
-        local.extend(xpath_ns(cell._tc,f'./a:txBody/a:lstStyle/a:{kind}/a:defRPr'))
+        local.extend(xpath_ns(cell._tc,f'./a:txBody/a:lstStyle/a:{kind}'))
     presentation=[
         node for kind in kinds
-        for node in xpath_ns(prs._element,f'./p:defaultTextStyle/a:{kind}/a:defRPr')
+        for node in xpath_ns(prs._element,f'./p:defaultTextStyle/a:{kind}')
     ]
     return local,presentation
 
@@ -950,7 +950,19 @@ def table_run_format(run, local, presentation, text_parts):
     def flag(name):
         v=next((node.get(name) for node in local+text_parts+inherited if node.get(name) not in (None,'def')),None)
         return v in ('1','true','on')
-    return font_mapping(expand_theme_font(font)),size,('bold' if flag('b') else 'regular'),flag('i')
+    cs=next((nodes[0] for node in local+inherited if (nodes:=xpath_ns(node,'./a:cs/@typeface'))
+             and nodes[0] and not nodes[0].startswith('+')),None)
+    lang=next((node.get('lang') for node in local+inherited if node.get('lang')),None)
+    return font_mapping(expand_theme_font(font)),cs,lang,size,('bold' if flag('b') else 'regular'),flag('i')
+
+
+def table_font_expression(latin, cs):
+    if not cs or cs==latin:
+        return typst_font_fallback(latin)
+    # A Khmer-only descriptor prevents a complex-script font that contains
+    # Latin glyphs from replacing the separately declared Latin face.
+    fallback='' if latin=='Libertinus Serif' else ', "Libertinus Serif"'
+    return f'((name:{stylize(cs)},covers:regex({stylize(KHMER_COVERAGE)})), {stylize(latin)}{fallback})'
 
 
 def table_cell_typst(sh, row_idx, col_idx, cell, properties, table_style, accent):
@@ -977,24 +989,46 @@ def table_cell_typst(sh, row_idx, col_idx, cell, properties, table_style, accent
     valign={MSO_ANCHOR.MIDDLE:'horizon',MSO_ANCHOR.BOTTOM:'bottom'}.get(cell.vertical_anchor,'top')
     align='left + '+valign
     paragraphs=[]
+    styles=[]
     for pa in cell.text_frame.paragraphs:
-        ha='center' if pa.alignment==PP_ALIGN.CENTER else 'right' if pa.alignment==PP_ALIGN.RIGHT else 'left'
-        align=ha+' + '+valign
-        bits=[]
-        local_defaults,presentation_defaults=table_text_defaults(cell,pa)
+        # Table cells use their own paragraph properties, not placeholder
+        # paragraph styles from the parent GraphicFrame.
+        local_par,presentation_par=table_paragraph_defaults(cell,pa)
+        sources=[('direct',ppr) for ppr in local_par]+[('presentation',ppr) for ppr in presentation_par]
+        style=resolve_paragraph_style(sources,pa.level)
+        fields=[]
+        for attribute,key in (('line_spacing','line'),('space_before','before'),('space_after','after')):
+            prop=getattr(style,attribute)
+            if prop is not None:
+                fields.extend((f'{key}-kind:{stylize(prop.value.kind)}', f'{key}-value:{prop.value.value:.3f}'))
+        ha=style.alignment.value if style.alignment else 'left'
+        align=('left' if ha=='justify' else ha)+' + '+valign
+        source_lines=[[]]
+        sizes=[]
+        local_defaults=[node for ppr in local_par for node in xpath_ns(ppr,'./a:defRPr')]
+        presentation_defaults=[node for ppr in presentation_par for node in xpath_ns(ppr,'./a:defRPr')]
         runs=iter(pa.runs)
         for item in pa._p:
             tag=etree.QName(item).localname
             # python-pptx exposes a:br in paragraph.text but not paragraph.runs.
             # Emit it in source order without flattening editable text runs.
             if tag=='br':
-                bits.append('#linebreak()')
+                source_lines.append([])
                 continue
             if tag!='r':
                 continue
             run=next(runs)
             if not run.text:continue
-            font,size,bold,italic=table_run_format(run,local_defaults,presentation_defaults,text_parts)
+            font,cs_font,lang,size,bold,italic=table_run_format(run,local_defaults,presentation_defaults,text_parts)
+            font_expr=table_font_expression(font,cs_font)
+            language=''
+            if lang and re.fullmatch(r'[a-z]{2,3}(?:-[a-z]{2})?',lang,re.I):
+                language_parts=lang.split('-')
+                language='lang: '+stylize(language_parts[0].lower())+', '
+                if len(language_parts)>1:
+                    language+='region: '+stylize(language_parts[1].upper())+', '
+
+            sizes.append(size)
             direct=xpath_ns(run._r,'./a:rPr/a:solidFill/*')
             local_color=next((nodes[0] for node in local_defaults if
                               (nodes:=xpath_ns(node,'./a:solidFill/*'))),None)
@@ -1003,12 +1037,38 @@ def table_cell_typst(sh, row_idx, col_idx, cell, properties, table_style, accent
             color=(resolve_color_node(direct[0] if direct else local_color,drawingml_tint=True)
                    or style_color or resolve_color_node(presentation_color,drawingml_tint=True)
                    or TEXT_FALLBACK)
-            for j,line in enumerate(run.text.replace('\v','\n').split('\n')):
-                if line:
-                    bits.append(f'#text(font: {typst_font_fallback(font)}, size: {size:.2f}pt, weight: "{bold}", fill: rgb("{color}"), '+('style: "italic", ' if italic else '')+f'{stylize(line)})')
-                if j<len(run.text.replace('\v','\n').split('\n'))-1:bits.append('#linebreak()')
-        paragraphs.append(''.join(bits))
-    body='#parbreak()'.join(paragraphs)
+            for index,part in enumerate(run.text.replace('\v','\n').split('\n')):
+                if index:source_lines.append([])
+                if part:source_lines[-1].append((part,font_expr,size,bold,italic,color,language))
+        end_style=xpath_ns(pa._p,'./a:endParaRPr')+local_defaults+presentation_defaults
+        default_size=next((size for node in end_style if (size:=oxml_size(node)) is not None),18.0)
+        preview_size=max(sizes,default=default_size)
+        styles.append((fields,preview_size,ha))
+        exact=style.line_spacing is not None and style.line_spacing.value.kind=='points'
+        editable_lines=[]
+        for source_line in source_lines:
+            line_size=max((run[2] for run in source_line),default=preview_size)
+            editable_runs=[]
+            for part,font_expr,size,bold,italic,color,language in source_line:
+                # A fixed-height source line uses one box based on its
+                # largest run. Automatic/percent spacing grows per run.
+                metric_size=line_size if exact else size
+                edges=''
+                if 0 < metric_size != preview_size:
+                    pitch=typst_target_pitch(style,metric_size)
+                    descent=.2*metric_size
+                    edges=f'top-edge: {pitch-descent:.3f}pt, bottom-edge: {-descent:.3f}pt, '
+                editable_runs.append(f'#text({edges}font: {font_expr}, size: {size:.2f}pt, weight: "{bold}", fill: rgb("{color}"), {language}'+('style: "italic", ' if italic else '')+f'{stylize(part)})')
+            editable_lines.append(''.join(editable_runs))
+        paragraphs.append('#linebreak()'.join(editable_lines))
+    if any(paragraphs):
+        body=''.join(
+            f'#PptxCellParagraph(font-size:{size:.3f}pt, align:{stylize(ha)}, '
+            f'first:{str(index==0).lower()}, last:{str(index==len(paragraphs)-1).lower()}'
+            + (', '+', '.join(fields) if fields else '') + f')[{content}]'
+            for index, (content,(fields,size,ha)) in enumerate(zip(paragraphs,styles)))
+    else:
+        body='#parbreak()'.join(paragraphs)
     stroke='none'
     # Respect direct cell edge lines. Missing edges use a light, thin gridline.
     edges=[]
@@ -2234,6 +2294,9 @@ for slide_no,slide in enumerate(prs.slides,1):
 
 master_lines=[line for decl in master_declarations.values() for line in [decl[0],*decl[1]]]
 layout_lines=[line for decl in layout_declarations.values() for line in [decl[0],*decl[1]]]
+if any('#PptxCellParagraph(' in chunk for chunk in master_lines+layout_lines+slide_sources):
+    shutil.copy(Path(__file__).with_name('table_paragraph.typ'), OUT/'table_paragraph.typ')
+    preamble.insert(3, '#import "table_paragraph.typ": PptxCellParagraph')
 (OUT/'main.typ').write_text('\n'.join(preamble+master_lines+layout_lines+slide_sources),encoding='utf8')
 for owner in [*master_manifest,*layout_manifest,*manifest]:
     for placement in owner.get('placements',[]):

@@ -419,7 +419,8 @@ def test_init_uses_current_master_layout_macro(tmp_path: Path, monkeypatch: pyte
     packaged_macro = (ROOT / "src/pptx_typst/templates/pptx-typst.typ").read_text(encoding="utf-8")
     copied_macro = (project / "pptx-typst.typ").read_text(encoding="utf-8")
     starter = (project / "main.typ").read_text(encoding="utf-8")
-    assert copied_macro == packaged_macro
+    paragraph_helper = (ROOT / "src/pptx_typst/table_paragraph.typ").read_text(encoding="utf-8")
+    assert copied_macro == packaged_macro + "\n" + paragraph_helper
     packaged_assets = ROOT / "src/pptx_typst/templates/assets"
     assert {path.name for path in (project / "assets").iterdir()} == {path.name for path in packaged_assets.iterdir()}
     assert "#let FieldNotes = PptxMaster(" in starter

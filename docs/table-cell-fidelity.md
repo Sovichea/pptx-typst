@@ -35,7 +35,7 @@ variants had 10/10 raster-identical slides before versus after the change.
 The test suite also exercises the nine-way anchor/inset matrix through both
 converters, including editable content, a 20.5 pt run and native breaks.
 
-## Limits and next test
+## Initial geometry-pass limits
 
 This was not tested with desktop PowerPoint. Merged cells, mixed horizontal
 alignment within a single cell, and variable or computed insets remain outside
@@ -72,3 +72,41 @@ cell-interior samples, not a full-slide color-pixel or text-placement claim.
 Reference behavior: [Microsoft table-style precedence](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/90de4085-5fbf-47a7-bc37-d59509481d0a),
 [LibreOffice built-in table styles](https://docs.libreoffice.org/oox/html/predefined-table-styles_8cxx_source.html)
 and [Typst table paint defaults](https://typst.app/docs/reference/model/table/).
+
+## Paragraph edges, point sizes and Khmer typefaces
+
+Imported cells use an explicit paragraph record for editable native text.
+Before/after spacing and line pitch keep their DrawingML units (points or a
+percentage), and separate paragraphs can use left, centered, right, and
+justified alignment inside the same cell. Fixed and percentage line spacing
+are not interchangeable. The Typst renderer uses a line-box approximation;
+its per-run point edges account for smaller type on hard lines. The reopened
+PPTX retains native paragraph settings, not the Typst approximation.
+If hand-editing an imported mixed-size line, recheck any explicit run edges
+when changing its size or the paragraph's pitch.
+
+For Khmer runs with a distinct explicit complex-script font, the intermediate
+uses a Khmer-only fallback descriptor and preserves the separate Latin family
+and language on re-export. Typefaces still need to be available to the
+renderer. This does not claim coverage of every complex-script or East Asian
+font declaration.
+
+In LibreOffice Impress 26.8 and Typst 0.15.2, six controlled cases covering
+189 matched baselines (Latin, Khmer, and mixed text, all three vertical anchors,
+point/percentage/default spacing, hard/soft breaks, and 10–24 pt runs) had a
+maximum Typst vertical error of **0.067 pt** and a maximum editable PPTX
+round-trip error of **0.000 pt** at the reported precision. One mixed-size
+absolute-pitch case improved from 17.900 to 0.051 pt worst case. These results
+measure known baselines, not glyph-by-glyph equality or line-wrap equivalence.
+
+For a new presentation, `pptx-typst init` and `pptx-typst module` include the
+same helper. Use literal arguments in a native editable cell, for example:
+
+```typst
+table.cell(align: left + top)[
+  #PptxCellParagraph(
+    font-size: 18pt, align: "left", first: true, last: true,
+    line-kind: "points", line-value: 24,
+  )[#text(size: 18pt)[Field inspection]]
+]
+```

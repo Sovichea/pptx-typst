@@ -28,9 +28,13 @@ def validate_layout() -> None:
 def _write_template(name: str, destination: Path, force: bool) -> None:
     if destination.exists() and not force:
         raise SystemExit(f"Refusing to overwrite {destination}; pass --force to replace it.")
-    source = resources.files("pptx_typst").joinpath("templates", name)
+    package = resources.files("pptx_typst")
+    source = package.joinpath("templates", name).read_text(encoding="utf-8")
+    if name == "pptx-typst.typ":
+        paragraph_helper = package.joinpath("table_paragraph.typ").read_text(encoding="utf-8")
+        source += "\n" + paragraph_helper
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    destination.write_text(source, encoding="utf-8")
     print(f"Created {destination}")
 
 
