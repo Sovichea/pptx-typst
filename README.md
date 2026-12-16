@@ -17,11 +17,11 @@ This checkout uses the Python Typst binding for previews and static artwork.
 python -m pip install pptx-typst
 ```
 
-The current [PyPI release](https://pypi.org/project/pptx-typst/) is `0.1.0`;
-its [release notes](https://github.com/Sovichea/pptx-typst/releases/tag/v0.1.0)
-describe that version. The commands and support matrix below describe **this
-checkout**, including unreleased table fidelity and source recovery work. To
-follow them, clone the repository, select this revision, and install it:
+The commands and support matrix below describe `0.2.0`. See the
+[release notes](https://github.com/Sovichea/pptx-typst/blob/main/docs/releases/v0.2.0.md)
+for changes and limitations, and [PyPI](https://pypi.org/project/pptx-typst/)
+for published versions. Before a release is published, clone this repository,
+select the corresponding source revision, and install from the checkout:
 
 ```console
 python -m pip install -e .
@@ -76,7 +76,7 @@ up Git or add a remote.
 
 Provide your Typst entrypoint, project folder, and intended slide size. Ask:
 
-> Follow the checkout’s [AGENTS.md](AGENTS.md).
+> Follow the checkout’s [AGENTS.md](https://github.com/Sovichea/pptx-typst/blob/main/AGENTS.md).
 > Make a separate structured Typst source for native PPTX export. Preserve the
 > original, keep text and tables editable, and verify the rendered and editable
 > output. Flag any loss of editability.
