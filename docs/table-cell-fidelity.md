@@ -110,3 +110,19 @@ table.cell(align: left + top)[
   )[#text(size: 18pt)[Field inspection]]
 ]
 ```
+
+## Merged grids
+
+Editable rectangular horizontal, vertical, and two-axis spans are now mapped
+between native PowerPoint merge origins and Typst's `colspan`/`rowspan`.
+Export requires literal physical track lengths and a complete grid with no
+gutters. Use either both literal `x` and `y` coordinates, or leave both to
+row-major placement. Out-of-bounds cells, overlaps and orphan PowerPoint
+continuations are reported instead of being flattened or silently rearranged.
+Different border paints on the segments of a single merged edge are not
+reconstructed.
+
+On a synthetic three-merge fixture the exported slide kept all three native
+merge extents, all seven text locations and all seven colored cell rectangles
+in the same LibreOffice rendering environment. The six existing no-table
+example decks also retained all 56 page rasters on forced reconstruction.

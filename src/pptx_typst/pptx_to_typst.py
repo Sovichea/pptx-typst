@@ -18,6 +18,7 @@ from collections import Counter,defaultdict
 import argparse
 from .pptx_geometry import shape_paths, preset_path
 from .pptx_mask import mask_image
+from .table_spans import source_spans
 from .table_styles import KHMER_COVERAGE, cell_paint, srgb_tint, table_style_definition, table_style_parts
 from .media_compat import convert_metafile
 from .paragraph_layout import resolve_paragraph_style, typst_target_pitch, typst_spacing
@@ -1100,7 +1101,7 @@ def normalize_table_row_heights(frame_height, row_heights):
     return heights
 
 
-def typst_table(sh):
+def typst_table(sh, origins):
     tbl=sh._element.xpath('.//a:tbl')[0]
     tblpr=tbl.xpath('./a:tblPr')[0]
     table_style,accent=table_style_definition(tblpr,TABLE_STYLES_ROOT)
@@ -1111,17 +1112,15 @@ def typst_table(sh):
     column_expr='('+', '.join(f'{w:.3f}pt' for w in widths)+')'
     row_expr='('+', '.join(f'{h:.3f}pt' for h in heights)+')'
     cells=[]
-    for ri in range(len(sh.table.rows)):
-        for ci in range(len(sh.table.columns)):
-            cells.append(table_cell_typst(sh,ri,ci,sh.table.cell(ri,ci),tblpr,table_style,accent))
+    merged=any(rowspan>1 or colspan>1 for _,_,rowspan,colspan in origins)
+    for ri,ci,rowspan,colspan in origins:
+        rendered=table_cell_typst(sh,ri,ci,sh.table.cell(ri,ci),tblpr,table_style,accent)
+        if merged:
+            rendered=rendered.replace('table.cell(',
+                f'table.cell(x:{ci},y:{ri},colspan:{colspan},rowspan:{rowspan},',1)
+        cells.append(rendered)
     return (f'table(columns:{column_expr},rows:{row_expr},gutter:0pt,stroke:none,'+
             ',\n  '.join(cells)+')')
-
-def table_has_spans(sh):
-    """Merged cells need colspan/rowspan mapping and are not flattened silently."""
-    cells=sh._element.xpath('.//a:tbl/a:tr/a:tc')
-    return any(tc.xpath('./a:tcPr[@gridSpan or @rowSpan or @hMerge or @vMerge]') for tc in cells)
-
 
 TEXT_FALLBACK='#111111'
 registered={}; media_contents={}; media_uses=defaultdict(list); manifest=[]; counts=Counter(); vector_assets={}; compatible_media={}; media_warnings=[]
@@ -1991,12 +1990,24 @@ for slide_no,slide in enumerate(prs.slides,1):
                     counts['smartart_placements']+=1
                     sm['placements'].append(obj)
                     continue
-            if getattr(sh,'has_table',False) and not table_has_spans(sh):
-                table=typst_table(sh)
+            if getattr(sh,'has_table',False):
+                try:
+                    origins=source_spans(sh.table)
+                except ValueError as exc:
+                    obj.update(type='unsupported',unsupported_kind='invalid_table_grid',warning=str(exc))
+                    counts['unsupported_placements']+=1
+                    sm['placements'].append(obj)
+                    continue
+                table=typst_table(sh,origins)
                 lines.append(f'{indent}// Editable PowerPoint table: {typst_comment(sh.name)}')
                 lines.append(typst_place(pl['x']-origin[0],pl['y']-origin[1],table,pl['rotation'],indent,
                                          source_object_key(sm,sh.shape_id)))
                 obj.update(type='table',rows=len(sh.table.rows),columns=len(sh.table.columns))
+                merges=[{'row':r,'column':c,'rowspan':rs,'colspan':cs}
+                        for r,c,rs,cs in origins if rs>1 or cs>1]
+                if merges:
+                    obj['merged_cells']=merges
+                    counts['table_merge_origins']+=len(merges)
                 counts['table_placements']+=1
                 sm['placements'].append(obj)
                 continue

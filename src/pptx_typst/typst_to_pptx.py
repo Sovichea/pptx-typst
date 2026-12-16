@@ -15,6 +15,7 @@ from pptx.enum.shapes import MSO_SHAPE, MSO_CONNECTOR
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.oxml.ns import qn
+from .table_spans import target_spans
 from .table_styles import KHMER_COVERAGE
 
 PX_PER_PT = 1.0
@@ -552,9 +553,21 @@ def table_cells(raw):
         else:return None
         cells.append((style,body))
     def values(name):
-        return [length(v) for v in re.findall(NUM+r'\s*(?:pt|mm|cm|in)?',args.get(name,''))]
+        raw=args.get(name,'').strip()
+        items=argsplit(raw[1:-1]) if raw.startswith('(') and raw.endswith(')') else [raw]
+        result=[]
+        for item in items:
+            if (match:=_TABLE_WIDTH.fullmatch(item)) is None:
+                return []
+            result.append(float(match[1])*_TABLE_UNITS[match[2]])
+        return result
     cols=values('columns');rows=values('rows')
-    if not cells or not cols or not rows or len(cells)!=len(cols)*len(rows):return None
+    if not cells or not cols or not rows:return None
+    for argument in ('gutter','column-gutter','row-gutter'):
+        if argument in args:
+            match=_TABLE_WIDTH.fullmatch(args[argument])
+            if match is None or float(match[1])!=0:
+                return None
     return cols,rows,cells,args
 
 
@@ -646,6 +659,7 @@ def table_edge_value(value, side, inherited):
 
 _TABLE_RGB = re.compile(r'rgb\(\s*"#(?:[A-Fa-f0-9]{6}|[A-Fa-f0-9]{8})"\s*\)')
 _TABLE_WIDTH = re.compile(r'([-+]?(?:\d+(?:\.\d+)?|\.\d+))\s*(pt|mm|cm|in)')
+_TABLE_UNITS={'pt':1.0,'mm':72/25.4,'cm':72/2.54,'in':72.0}
 
 
 # Typst's preset sRGB values differ from CSS (for example, 'blue').
@@ -679,8 +693,7 @@ def add_table_edge(tc_pr, tag, value):
         if len(widths)>1 or len(paints)>1 or len(widths)+len(paints)!=len(tokens):
             return False
         if widths:
-            units={'pt':1.0,'mm':72/25.4,'cm':72/2.54,'in':72.0}
-            width=float(widths[0][1])*units[widths[0][2]]
+            width=float(widths[0][1])*_TABLE_UNITS[widths[0][2]]
         if paints:
             pigment=paints[0]
     if value=='none' or width<=0:
@@ -728,7 +741,12 @@ def add_table(slide,child,x,y,rot,audit,slide_num):
     parsed=table_cells(child)
     if not parsed:return False
     cols,rows,cells,args=parsed
-    if any(v<=0 for v in cols+rows):return False
+    if any(not math.isfinite(v) or v<=0 for v in cols+rows):return False
+    try:
+        origins=target_spans(cells,len(rows),len(cols))
+    except ValueError as exc:
+        show_unsupported(audit,'invalid_table_grid',str(exc),slide_num)
+        return True
     total_w=sum(cols);total_h=sum(rows)
     shape=slide.shapes.add_table(len(rows),len(cols),Pt(x),Pt(y),Pt(total_w),Pt(total_h))
     table=shape.table
@@ -738,9 +756,10 @@ def add_table(slide,child,x,y,rot,audit,slide_num):
     table.horz_banding=table.vert_banding=False
     for i,w in enumerate(cols):table.columns[i].width=Pt(w)
     for i,h in enumerate(rows):table.rows[i].height=Pt(h)
-    for idx,(style,body) in enumerate(cells):
-        col=idx%len(cols)
-        cell=table.cell(idx//len(cols),col)
+    for row,col,rowspan,colspan,style,body in origins:
+        cell=table.cell(row,col)
+        if rowspan>1 or colspan>1:
+            cell.merge(table.cell(row+rowspan-1,col+colspan-1))
         fill=style.get('fill','auto')
         if fill=='auto':
             fill=table_column_value(args.get('fill','none'),col)
@@ -794,7 +813,14 @@ def add_table(slide,child,x,y,rot,audit,slide_num):
                 add_table_edge(cell._tc.get_or_add_tcPr(),tag,'none')
     if abs(rot)>0.001:shape._element.xfrm.set('rot',str(round(rot*60000)))
     audit['tables']+=1
-    audit['items'].append({'slide':slide_num,'type':'table','x':round(x,2),'y':round(y,2),'w':round(total_w,2),'h':round(total_h,2),'rows':len(rows),'columns':len(cols),'rotation':round(rot,2)})
+    item={'slide':slide_num,'type':'table','x':round(x,2),'y':round(y,2),
+          'w':round(total_w,2),'h':round(total_h,2),'rows':len(rows),
+          'columns':len(cols),'rotation':round(rot,2)}
+    merges=[{'row':r,'column':c,'rowspan':rs,'colspan':cs}
+            for r,c,rs,cs,_,_ in origins if rs>1 or cs>1]
+    if merges:
+        item['merged_cells']=merges
+    audit['items'].append(item)
     return True
 
 
